@@ -50,6 +50,7 @@ from sexier import MainWindow as SexierMainWindow
 from sub_me import SubMeApp
 from saxsting import SAXStingApp
 from SAXSpectation import SAXSpectationApp
+from dammif import DammifApp
 
 # (button, description, window)
 TOOLS = [
@@ -68,6 +69,9 @@ TOOLS = [
     ("SAXSpectations",
      "Fits of models to the data (.fit, .fir): normalised residuals, chi² and comparison.",
      SAXSpectationApp),
+    ("Dammif",
+     "Ab initio models from a GNOM P(r): DAMMIF, average by DAMAVER, refinement by DAMMIN.",
+     DammifApp),
 ]
 
 
@@ -77,7 +81,7 @@ class SAXSLauncher(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("JMB-Scripts: SAXSier")
-        self.resize(560, 440)
+        self.resize(560, 500)
         self.opened_windows = []
 
         main_widget = QWidget()
