@@ -19,7 +19,7 @@ All plots are automatically save as image and txt files in dedicated folder. Thi
 <img width="672" height="640" alt="image" src="https://github.com/user-attachments/assets/cb51ad82-b1a8-49f7-b2d1-e455dc2c2034" />
 
 
-*(Launcher of version 4)*
+
 
 
 SAXSier is a software toolkit designed to streamline the Small-Angle X-ray Scattering (SAXS) analysis pipeline. It facilitates buffer subtraction for SEC-SAXS, automated Guinier assessment, molecular weight estimation, Pair-Distance Distribution $P(r)$ calculations, comparison of fits and ab initio modelling, bridging the gap between raw beamline data and biophysical interpretation.
