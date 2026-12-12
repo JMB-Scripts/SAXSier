@@ -23,7 +23,7 @@ from scipy.integrate import cumulative_trapezoid, simpson
 from scipy.ndimage import median_filter
 from scipy.stats import linregress
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import QApplication
 
 ###############################################
@@ -172,6 +172,48 @@ def parse_frame_number(filename):
         return int(match.group(1))
     numbers = re.findall(r'\d+', filename)
     return int(numbers[-1]) if numbers else None
+
+
+def sort_frames(files):
+    """
+    Sorts a list of (name, data) by frame number. Returns (files, numbers).
+    If the numbers are missing or not unique, the frames are numbered 1, 2, 3...
+    """
+    numbers = [parse_frame_number(name) for name, _ in files]
+    if None in numbers or len(set(numbers)) < len(numbers):
+        numbers = list(range(1, len(files) + 1))
+    order = np.argsort(numbers)
+    return [files[k] for k in order], np.array(numbers)[order]
+
+
+class FileLoadingThread(QThread):
+    """Reads every .dat file of a folder in the background."""
+    loading_finished = Signal(list)
+
+    def __init__(self, directory):
+        super().__init__()
+        self.directory = directory
+
+    def run(self):
+        files = []
+        try:
+            names = sorted(f for f in os.listdir(self.directory) if f.endswith(".dat"))
+        except OSError as e:
+            print(f"Cannot read {self.directory}: {e}")
+            names = []
+        # An average written by Ragtime is not a frame of the series
+        names = [n for n in names if not n.startswith("average-")]
+        for name in names:
+            try:
+                files.append((name, read_dat(os.path.join(self.directory, name))))
+            except (OSError, ValueError) as e:
+                print(f"Skipped: {e}")
+        self.loading_finished.emit(files)
+
+
+def breakable(text):
+    """Lets Qt wrap long file names after each underscore."""
+    return text.replace('_', '_\u200b')
 
 
 ###############################################

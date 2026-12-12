@@ -31,7 +31,8 @@ import os
 import shutil
 
 from saxs_common import (
-    BLUE, DARK_RED, UNITS, set_role, run_standalone, read_dat, convert_unit, parse_frame_number,
+    BLUE, DARK_RED, UNITS, set_role, run_standalone, convert_unit, FileLoadingThread,
+    sort_frames, breakable,
     guinier_fit, find_guinier_region, mw_from_vc,
 )
 from saxs_plots import PlotTabs, MwLimitRow, new_canvas, cursor_text
@@ -41,36 +42,11 @@ import matplotlib
 from matplotlib.widgets import SpanSelector
 from scipy.integrate import simpson
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
-
-
-class FileLoadingThread(QThread):
-    """Reads every .dat file of a folder in the background."""
-    loading_finished = Signal(list)
-
-    def __init__(self, directory):
-        super().__init__()
-        self.directory = directory
-
-    def run(self):
-        files = []
-        try:
-            names = sorted(f for f in os.listdir(self.directory) if f.endswith(".dat"))
-        except OSError as e:
-            print(f"Cannot read {self.directory}: {e}")
-            names = []
-        # An average written by Ragtime is not a frame of the series
-        names = [n for n in names if not n.startswith("average-")]
-        for name in names:
-            try:
-                files.append((name, read_dat(os.path.join(self.directory, name))))
-            except (OSError, ValueError) as e:
-                print(f"Skipped: {e}")
-        self.loading_finished.emit(files)
 
 
 def average_normalized(curves):
@@ -278,7 +254,7 @@ class SAXSAnalysisApp(QMainWindow):
     def load_directory(self, folder):
         self.reset()
         self.directory_path = folder
-        self.folder_label.setText(_breakable(f"Loading {os.path.basename(folder)}..."))
+        self.folder_label.setText(breakable(f"Loading {os.path.basename(folder)}..."))
         self.browse_button.setEnabled(False)
         self.worker = FileLoadingThread(folder)
         self.worker.loading_finished.connect(self._on_files_loaded)
@@ -293,13 +269,8 @@ class SAXSAnalysisApp(QMainWindow):
             QMessageBox.warning(self, "No Data", "No valid .dat files could be read.")
             return
 
-        numbers = [parse_frame_number(name) for name, _ in files]
-        if None in numbers or len(set(numbers)) < len(numbers):
-            numbers = list(range(1, len(files) + 1))
-        order = np.argsort(numbers)
-        self.raw_files = [files[k] for k in order]
-        self.frames = np.array(numbers)[order]
-        self.folder_label.setText(_breakable(
+        self.raw_files, self.frames = sort_frames(files)
+        self.folder_label.setText(breakable(
             f"{os.path.basename(self.directory_path)}: {len(files)} frames "
             f"({self.frames[0]}–{self.frames[-1]})"))
         self._convert_and_analyse()
@@ -448,7 +419,7 @@ class SAXSAnalysisApp(QMainWindow):
         else:
             best = " (best)" if self.current_index == self.best_index else ""
             name = self.files_data[self.current_index][0]
-            self.file_label.setText(_breakable(f"{self.frames[self.current_index]}{best}: {name}"))
+            self.file_label.setText(breakable(f"{self.frames[self.current_index]}{best}: {name}"))
         self.result_label.setWordWrap(bool(message))
         if self.result:
             fit = self.result['fit']
@@ -692,11 +663,6 @@ class SAXSAnalysisApp(QMainWindow):
         if self.save_timer.isActive():
             self._save_overview()
         super().closeEvent(event)
-
-
-def _breakable(text):
-    """Lets Qt wrap long file names after each underscore."""
-    return text.replace('_', '_​')
 
 
 if __name__ == "__main__":
