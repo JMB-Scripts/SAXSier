@@ -1,874 +1,680 @@
 """
-SAXSting v5.0: SAXS Data Analysis & Comparison Tool
----------------------------------------------------
-A GUI for high-throughput SAXS primary analysis, designed for rapid comparison,
-Guinier refinement, and publication-quality data export.
+SAXSting v6.0: comparison of several SAXS curves (part of the SAXSier suite).
 
---- USER MANUAL & WORKFLOW ---
+WORKFLOW
+1. "Add .dat Files", or drag and drop them on the window. Each file is analysed at once, with
+   the same automatic Guinier region as Sexier.
+2. The table is the list of files. Its check boxes choose the curves to plot and to average.
+   Click on a row to highlight its curve.
+3. To change the Guinier region of the selected file: qmin/qmax, then "Refine Selected".
+4. "Raw" shows the intensities as they are, "Superimpose" divides them by I(0).
+5. "Average Checked Files" saves the mean of the checked curves.
+   "Save Full Report" saves the plots, the table and the curves.
 
-1. DATA LOADING
-   - Drag & Drop .dat files into the list or use the "Add .dat Files" button.
-   - Unit Detection: If data is in nm^-1, it is automatically converted to A^-1 
-     (a summary warning will appear if conversion occurred).
+CONVENTIONS
+- q is in A^-1. Files in nm^-1 are converted: see "q unit in files".
+- qmin/qmax are indices in the data, both included, as in Ragtime and Sexier.
 
-2. PRIMARY ANALYSIS (Guinier)
-   - Click [Auto-Process]: Runs the "Sexier" algorithm on ALL files to automatically 
-     find the optimal linear Guinier region (optimizing for qmax*Rg ~ 1.3).
-   - Manual Refinement: 
-     1. Select a specific file in the list.
-     2. Adjust the 'qmin index' and 'qmax index' in the "Manual Refinement" box.
-     3. Click [Refine Selected] to update only that file.
+METHODS
+- Guinier: ln I(q) = ln I(0) - (Rg^2 / 3) q^2 ; residuals are divided by sigma(I) / I
+- MW (proteins): Vc = I(0) / integral(q.I(q) dq) ; MW = Vc^2 / Rg / 0.1231
+  The automatic limits of "MW up to q" are calculated for each file.
+- Porod: corrected volume, as in Sexier ; MW = V / 1.2
+- Vc integral: divided by I(0), so that curves of different concentrations can be compared.
+  A curve that keeps rising often means that the buffer is badly subtracted.
+- Average: each curve is divided by its I(0), then weighted by 1/sigma^2.
 
-3. MOLECULAR WEIGHT & OLIGOMERS
-   - Enter the theoretical Monomer MW (in kDa) in the "Expected MW" box.
-   - Click [Calculate State] to compute the oligomeric state (e.g., 2.1 ≈ Dimer) 
-     based on the Volume of Correlation (Vc) derived MW.
-
-4. VISUALIZATION
-   - Use [Raw] to see original intensities or [Superimpose] to normalize by I(0).
-   - Toggle [Log-Log Plot] for the scattering curve.
-   - Hover over any plot to see precise X/Y coordinates in the status bar.
-
-5. DATA OPERATIONS
-   - Average: Check specific files in the list and click [Average Checked Files] 
-     to generate and save a normalized, averaged dataset.
-
-6. SAVING & EXPORT
-   - Click [Save Full Report] and select a parent directory.
-   - The tool creates a smart folder (e.g., "SAXSting-01") containing:
-     a) Plots (PNG & SVG) for Curves, Guinier fits, and Kratky plots.
-     b) Summary Table (TXT) with all parameters and limits.
-     c) /source_data_txt/ folder: Individual .txt files for every sample 
-        (Curve data, Guinier Fits+Residuals, Kratky coords) for replotting in Excel/Origin.
+OUTPUT of "Save Full Report": a new folder SAXSting-NN with
+- 00_Results_Summary.txt and the plots (PNG and SVG)
+- source_data_txt/: curve, Guinier fit, Kratky and Vc integral of each file
 """
+import os
 
-import matplotlib
-matplotlib.use('QtAgg')
+from saxs_common import (
+    BLUE, UNITS, set_role, run_standalone, read_dat, convert_unit, breakable,
+    guinier_fit, find_guinier_region, mw_from_vc, mw_q_limit, porod, vc_integral,
+    average_normalized,
+)
+from saxs_plots import PlotTabs, MwLimitRow, cursor_text, log_limits
 
 import numpy as np
-import matplotlib.pyplot as plt
+import matplotlib
 from matplotlib.figure import Figure
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from scipy import integrate
-from scipy.stats import linregress
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-                             QLabel, QPushButton, QListWidget, QFileDialog, QMessageBox,
-                             QGridLayout, QFrame, QTableWidget, QTableWidgetItem,
-                             QAbstractItemView, QTabWidget, QLineEdit, QGroupBox, QListWidgetItem,
-                             QHeaderView, QButtonGroup, QCheckBox, QStatusBar, QInputDialog)
+from scipy.ndimage import median_filter
+
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QColor, QPalette
-
-import os
-import sys
-import datetime
-
-###############################################
-#
-# Helper Functions
-#
-###############################################
-
-def _read_dat_file(file_path):
-    valid_data_rows = []
-    try:
-        with open(file_path, 'r') as f:
-            for line in f:
-                if not line.strip() or line.strip().startswith('#'):
-                    continue
-                parts = line.strip().split()
-                if len(parts) >= 3:
-                    try:
-                        q, i, err = map(float, parts[:3])
-                        if np.isnan(q) or np.isnan(i) or np.isnan(err):
-                            continue
-                        valid_data_rows.append([q, i, err])
-                    except ValueError:
-                        continue
-    except Exception as e:
-        print(f"❌ Error reading file {os.path.basename(file_path)}: {e}")
-        return None
-    if not valid_data_rows:
-        return None
-    return np.array(valid_data_rows, dtype=np.float64)
-
-
-def _sexier_auto_search(q, I):
-    """
-    The exact algorithm from Sexier v7.2 to find the best Guinier region.
-    """
-    positive_mask = I > 0
-    if not np.any(positive_mask): return None
-        
-    q_sq = q**2
-    with np.errstate(invalid='ignore'):
-        ln_I = np.log(I)
-
-    best_score = -np.inf
-    best_result = None
-
-    min_pts = 5
-    max_pts = 160
-    max_start = 40
-    
-    data_len = len(q)
-    search_len = min(data_len, 400) 
-
-    for size in range(min_pts, min(max_pts, search_len)):
-        for start in range(0, min(max_start, search_len - size)):
-            end = start + size
-            
-            q_win = q[start:end]
-            I_win = I[start:end]
-            lnI_win = ln_I[start:end]
-            qsq_win = q_sq[start:end]
-            
-            if np.any(np.isinf(lnI_win)) or np.any(np.isnan(lnI_win)): continue
-
-            slope, intercept, r_value, _, _ = linregress(qsq_win, lnI_win)
-
-            if slope >= 0: continue 
-
-            rg = np.sqrt(-3 * slope)
-            
-            # Sexier Constraints: 1.1 <= qmax*Rg <= 1.5 AND qmin*Rg <= 0.8
-            qmin_rg = q[start] * rg
-            qmax_rg = q[end - 1] * rg
-            
-            if not (0.9 <= qmax_rg <= 1.6 and qmin_rg <= 0.9): 
-                 continue
-
-            score = (r_value**8) + (1 - abs(qmax_rg - 1.3))
-            
-            if score > best_score:
-                best_score = score
-                best_result = {
-                    'rg': rg, 'i0': np.exp(intercept), 'r2': r_value**2,
-                    'start_idx': start, 'end_idx': end,
-                    'slope': slope, 'intercept': intercept,
-                    'qmin': q[start], 'qmax': q[end-1],
-                    'qmin_rg': qmin_rg, 'qmax_rg': qmax_rg,
-                    'q_sq_data': qsq_win, 'ln_I_data': lnI_win
-                }
-
-    return best_result
-
-def _perform_guinier_fit_manual(q, I, start_idx, end_idx):
-    """Manual fit used when user specifies line numbers."""
-    if start_idx < 0: start_idx = 0
-    if end_idx > len(q): end_idx = len(q)
-    if start_idx >= end_idx or (end_idx - start_idx) < 3: return None
-
-    q_win = q[start_idx:end_idx]
-    I_win = I[start_idx:end_idx]
-    if np.any(I_win <= 0): return None
-
-    q_sq = q_win**2
-    ln_I = np.log(I_win)
-    slope, intercept, r_value, _, _ = linregress(q_sq, ln_I)
-
-    if slope >= 0: return None 
-
-    rg = np.sqrt(-3 * slope)
-    i0 = np.exp(intercept)
-    
-    return {
-        'rg': rg, 'i0': i0, 'r2': r_value**2,
-        'start_idx': start_idx, 'end_idx': end_idx,
-        'slope': slope, 'intercept': intercept,
-        'qmin': q[start_idx], 'qmax': q[end_idx-1],
-        'qmin_rg': q[start_idx] * rg, 'qmax_rg': q[end_idx-1] * rg,
-        'q_sq_data': q_sq, 'ln_I_data': ln_I
-    }
-
-def _estimate_molecular_weight(q, I, i0, rg):
-    q_limit = 0.3
-    mask = q <= q_limit
-    if np.sum(mask) < 5: return 0
-    
-    q_sub = q[mask]
-    I_sub = I[mask]
-    
-    integral = integrate.simpson(I_sub * q_sub, x=q_sub)
-    if integral <= 0 or rg <= 0: return 0
-
-    Vc = i0 / integral
-    QR = Vc**2 / rg
-    mw = QR / 0.1231 
-    return mw
+from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
+)
 
 
 ###############################################
-#
-# Main Application Class
-#
+# One file
 ###############################################
 
-class FileListWidget(QListWidget):
-    def __init__(self, main_window_ref=None, parent=None):
-        super().__init__(parent)
-        self.setAcceptDrops(True)
-        self.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.main_window_ref = main_window_ref
+class Curve:
+    """A file with its analysis. fit is None when there is no Guinier region."""
 
-    def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls(): event.accept()
-        else: event.ignore()
+    def __init__(self, path):
+        self.path = path
+        self.name = os.path.basename(path)      # made unique by SAXStingApp._name_curves
+        self.raw = read_dat(path)
+        self.checked = True
+        self.color = BLUE
+        self.fit = None
+        self.limit = self.mw = self.mw_porod = 0.0
 
-    def dragMoveEvent(self, event):
-        if event.mimeData().hasUrls(): 
-            event.setDropAction(Qt.CopyAction)
-            event.accept()
-        else: event.ignore()
+    def set_unit(self, unit):
+        """Puts q in A^-1 and finds the Guinier region. Returns True if q was converted."""
+        data, converted = convert_unit(self.raw, unit)
+        self.q, self.i, self.err = data.T
+        self.find_region()
+        return converted
 
-    def dropEvent(self, event):
-        if event.mimeData().hasUrls():
-            event.setDropAction(Qt.CopyAction)
-            event.accept()
-            
-            converted_count = 0
-            mw = self.main_window_ref
-            if not mw:
-                curr = self.parent()
-                while curr:
-                    if isinstance(curr, SAXStingApp):
-                        mw = curr
-                        break
-                    curr = curr.parent()
+    def find_region(self):
+        region = find_guinier_region(self.q, self.i)
+        self.fit = None
+        if region:
+            self.refine(*region[:2])
 
-            if mw:
-                for url in event.mimeData().urls():
-                    if url.isLocalFile() and url.toLocalFile().endswith('.dat'):
-                        was_converted = mw.add_file_to_list(url.toLocalFile())
-                        if was_converted:
-                            converted_count += 1
-                
-                if converted_count > 0:
-                    QMessageBox.information(self, "Unit Conversion", 
-                                          f"{converted_count} file(s) detected in nm⁻¹ and converted to Å⁻¹.")
-        else:
-            event.ignore()
+    def refine(self, imin, imax):
+        """Guinier fit on this range. Raises ValueError if it is not possible."""
+        self.fit = guinier_fit(self.q, self.i, self.err, imin, imax)
+        self.mw_porod = porod(self.q, self.i, self.fit.i0, self.fit.rg)[2]
+
+    def update_mw(self, choice, manual_limit=None):
+        if self.fit:
+            f = self.fit
+            self.limit = (min(manual_limit, self.q[-1]) if manual_limit
+                          else mw_q_limit(choice, self.q, self.i, f.i0, f.rg))
+            self.mw = mw_from_vc(self.q, self.i, f.i0, f.rg, self.limit)
+
+    def kratky(self):
+        x = self.q * self.fit.rg
+        return x, x**2 * self.i / self.fit.i0
+
+    def integral(self):
+        return vc_integral(self.q, self.i / self.fit.i0)
+
+
+def oligomer_state(mw, monomer):
+    """Ratio to the monomer and probable state. Empty if the monomer MW is not given."""
+    if not monomer:
+        return ""
+    ratio = mw / monomer
+    n = round(ratio)
+    return f"{ratio:.2f} ({n}-mer)" if n >= 1 and abs(ratio - n) < 0.2 else f"{ratio:.2f} (unclear)"
+
+
+###############################################
+# Plots. view: dict with curves (list), selected (Curve or None), normalized, log_q, legend
+###############################################
+
+def _style(view, curve):
+    """The selected curve is thicker and above the others."""
+    if curve is view['selected']:
+        return dict(color=curve.color, lw=2.2, zorder=5)
+    return dict(color=curve.color, lw=1, alpha=0.45 if view['selected'] else 0.9)
+
+
+def _legend(ax, view, **options):
+    if view['legend'] and 0 < len(ax.get_legend_handles_labels()[0]) <= 15:
+        ax.legend(fontsize=8, **options)
+
+
+def _short(name):
+    return name if len(name) <= 40 else "..." + name[-37:]     # the frame number is near the end
+
+
+def draw_curves(fig, view):
+    ax = fig.subplots()
+    limits = []
+    for c in view['curves']:
+        if view['normalized'] and not c.fit:
+            continue
+        i = c.i / c.fit.i0 if view['normalized'] else c.i
+        ax.plot(c.q, i, label=_short(c.name), **_style(view, c))
+        if np.any(i > 0):
+            limits.append(log_limits(i))
+    ax.set_yscale('log')
+    if view['log_q']:
+        ax.set_xscale('log')
+    if limits:
+        ax.set_ylim(min(low for low, _ in limits), max(high for _, high in limits))
+    ax.grid(True, alpha=0.5)
+    ax.set(title='Curves divided by I(0)' if view['normalized'] else 'Curves',
+           xlabel='q (Å⁻¹)', ylabel='I(q) / I(0)' if view['normalized'] else 'I(q)')
+    _legend(ax, view)
+
+
+def draw_guinier(fig, view):
+    ax, ax_res = fig.subplots(2, 1, sharex=True, gridspec_kw={'height_ratios': [3, 1]})
+    for c in view['curves']:
+        if c.fit:
+            f = c.fit
+            shift = np.log(f.i0) if view['normalized'] else 0
+            style = _style(view, c)
+            alpha = style.get('alpha', 1)
+            ax.plot(f.q**2, f.ln_i - shift, 'o', ms=3, color=c.color, alpha=alpha, label=_short(c.name))
+            ax.plot(f.q**2, f.ln_fit - shift, **style)
+            ax_res.plot(f.q**2, f.residuals, 'o', ms=2, color=c.color, alpha=alpha)
+    ax_res.axhline(0, color='grey', lw=1)
+    ax.set(title='Guinier', ylabel='ln I(q)/I(0)' if view['normalized'] else 'ln I(q)')
+    ax_res.set(xlabel='q² (Å⁻²)', ylabel='Res/σ')
+    for a in (ax, ax_res):
+        a.grid(True, alpha=0.5)
+    _legend(ax, view)
+
+
+def draw_kratky(fig, view):
+    ax = fig.subplots()
+    top = 1.5
+    for c in view['curves']:
+        if c.fit:
+            x, y = c.kratky()
+            ax.plot(x, y, label=_short(c.name), **_style(view, c))
+            visible = y[x <= 8]
+            if len(visible):      # smoothed: a few noisy points must not squash the curves
+                top = max(top, 1.15 * median_filter(visible, 15, mode='nearest').max())
+    # Maximum expected for a globular protein
+    ax.axvline(np.sqrt(3), color='grey', ls='--')
+    ax.axhline(3 / np.e, color='grey', ls='--')
+    ax.set_xlim(0, 8)
+    ax.set_ylim(0, min(top, 5))
+    ax.grid(True, alpha=0.5)
+    ax.set(title='Normalised Kratky', xlabel='q·Rg', ylabel='(q·Rg)²·I(q)/I(0)')
+    _legend(ax, view)
+
+
+def draw_integral(fig, view):
+    ax = fig.subplots()
+    for c in view['curves']:
+        if c.fit:
+            ax.plot(c.q, c.integral(), label=_short(c.name), **_style(view, c))
+            ax.plot(c.limit, np.interp(c.limit, c.q, c.integral()), 'o', ms=5, color=c.color)
+    ax.set_ylim(bottom=0)
+    ax.grid(True, alpha=0.5)
+    ax.set(title='Vc integral (dot: limit used for the MW)', xlabel='q (Å⁻¹)', ylabel='Integral of q·I(q)/I(0)')
+    _legend(ax, view, loc='lower right')
+
+
+def draw_overview(fig, view):
+    # No legend here: the colours are in the table
+    view = dict(view, legend=False)
+    parts = fig.subfigures(2, 2)
+    for part, draw in zip(parts.flat, (draw_curves, draw_guinier, draw_kratky, draw_integral)):
+        draw(part, view)
+
+
+TABS = [
+    ("Overview", draw_overview, 9),
+    ("Curves", draw_curves, 12),
+    ("Guinier", draw_guinier, 12),
+    ("Kratky", draw_kratky, 12),
+    ("Vc integral", draw_integral, 12),
+]
+
+
+###############################################
+# Main window
+###############################################
+
+COLUMNS = ["File", "Rg (Å)", "I(0)", "MW Vc (kDa)", "MW Porod (kDa)", "State",
+           "qmin", "qmax", "qmin·Rg", "qmax·Rg", "R²"]
+
+
+class NumberItem(QTableWidgetItem):
+    """Cell sorted by its value, not by its text."""
+
+    def __init__(self, text, value):
+        super().__init__(text)
+        self.value = value
+        self.setTextAlignment(Qt.AlignCenter)
+
+    def __lt__(self, other):
+        return bool(self.value < other.value)
 
 
 class SAXStingApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SAXSting v5.0")
-        self.setGeometry(100, 100, 1600, 950)
-        
-        self.file_map = {} 
-        self.results = {} 
-        self.view_normalized = False
-        
-        # Styles
-        self.btn_style_normal = "font-weight: bold; background-color: #e0e0e0; color: black; border: 1px solid #999; border-radius: 4px; padding: 6px;"
-        self.btn_style_active = "font-weight: bold; background-color: #0078d7; color: white; border: 1px solid #005a9e; border-radius: 4px; padding: 6px;"
-        self.btn_style_action = "font-weight: bold; background-color: #28a745; color: white; border-radius: 4px; padding: 6px;"
-        self.btn_style_process = "font-weight: bold; font-size: 13px; background-color: #ff4444; color: white; border-radius: 4px; padding: 6px; margin: 5px 0;"
-        self.btn_style_processing = "font-weight: bold; font-size: 13px; background-color: #b30000; color: white; border-radius: 4px; padding: 6px; margin: 5px 0;"
-        self.btn_style_quit = "font-weight: bold; color: white; background-color: #8b0000; border-radius: 4px; padding: 6px;"
+        self.setWindowTitle("JMB-Scripts: SAXSting v6.0, comparison of curves")
+        self.setAcceptDrops(True)
+        self.curves = []
+        self._build_ui()
+        screen = self.screen().availableGeometry()
+        self.resize(min(1500, int(screen.width() * 0.95)), min(920, int(screen.height() * 0.92)))
+        self._update()
 
-        self.init_plots()
-        self.setup_ui()
+    # --- Interface ---
 
-    def init_plots(self):
-        self.fig_saxs = Figure(figsize=(5, 5))
-        self.canvas_saxs = FigureCanvasQTAgg(self.fig_saxs)
-        self.ax_saxs = self.fig_saxs.add_subplot(111)
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QHBoxLayout(central)
+        layout.setContentsMargins(8, 8, 8, 8)
 
-        self.fig_guinier = Figure(figsize=(5, 5))
-        self.canvas_guinier = FigureCanvasQTAgg(self.fig_guinier)
-        gs = self.fig_guinier.add_gridspec(4, 1, hspace=0.05)
-        self.ax_guinier = self.fig_guinier.add_subplot(gs[:3, 0])
-        self.ax_resid = self.fig_guinier.add_subplot(gs[3, 0], sharex=self.ax_guinier)
-
-        self.fig_kratky = Figure(figsize=(5, 5))
-        self.canvas_kratky = FigureCanvasQTAgg(self.fig_kratky)
-        self.ax_kratky = self.fig_kratky.add_subplot(111)
-
-    def setup_ui(self):
-        main_widget = QWidget()
-        self.setCentralWidget(main_widget)
-        main_layout = QVBoxLayout(main_widget)
-        
-        # --- TOP SECTION (Plots + Controls) ---
-        top_layout = QHBoxLayout()
-        top_layout.addWidget(self.canvas_saxs, stretch=3)
-
-        # --- CONTROL PANEL ---
-        control_scroll = QWidget()
-        control_layout = QVBoxLayout(control_scroll)
-        
-        control_frame = QFrame()
-        control_frame.setFrameStyle(QFrame.StyledPanel | QFrame.Raised)
-        control_frame.setLayout(control_layout)
-        control_frame.setFixedWidth(380)
-
-        # Title (Fixed Font: Arial)
-        title = QLabel("SAXSting v5.0")
-        title.setFont(QFont("Arial", 16, QFont.Bold))
-        title.setAlignment(Qt.AlignCenter)
-        control_layout.addWidget(title)
-        
-        # 1. Load Data
-        grp_load = QGroupBox("1. Data Loading")
-        lay_load = QVBoxLayout(grp_load)
-        btn_browse = QPushButton("Add .dat Files")
-        btn_browse.clicked.connect(self._browse_files)
-        lay_load.addWidget(btn_browse)
-        
-        self.list_widget = FileListWidget(main_window_ref=self)
-        self.list_widget.itemSelectionChanged.connect(self.on_file_selected)
-        self.list_widget.itemChanged.connect(self.on_check_changed)
-        lay_load.addWidget(self.list_widget)
-        control_layout.addWidget(grp_load)
-
-        # === AUTO PROCESS BUTTON (Sexier Algo) ===
-        self.btn_process_all = QPushButton("Auto-Process")
-        self.btn_process_all.setToolTip("Runs the Sexier Auto-Rg search algorithm on all files")
-        self.btn_process_all.setStyleSheet(self.btn_style_process)
-        self.btn_process_all.clicked.connect(self.run_auto_process_sexier)
-        control_layout.addWidget(self.btn_process_all)
-
-        # 2. Guinier Settings (Manual Individual)
-        grp_guinier = QGroupBox("2. Guinier (Manual Refinement)")
-        lay_guinier = QGridLayout(grp_guinier)
-        
-        self.lbl_selected_file = QLabel("No file selected")
-        self.lbl_selected_file.setStyleSheet("color: gray; font-style: italic; font-size: 11px;")
-        lay_guinier.addWidget(self.lbl_selected_file, 0, 0, 1, 2)
-
-        self.manual_start_inp = QLineEdit()
-        self.manual_end_inp = QLineEdit()
-        
-        lay_guinier.addWidget(QLabel("qmin index:"), 1, 0)
-        lay_guinier.addWidget(self.manual_start_inp, 1, 1)
-        lay_guinier.addWidget(QLabel("qmax index:"), 2, 0)
-        lay_guinier.addWidget(self.manual_end_inp, 2, 1)
-        
-        self.btn_refine_selected = QPushButton("Refine Selected")
-        self.btn_refine_selected.setToolTip("Update fit for the highlighted file only")
-        self.btn_refine_selected.setStyleSheet(self.btn_style_action)
-        self.btn_refine_selected.clicked.connect(self.refine_selected_file)
-        lay_guinier.addWidget(self.btn_refine_selected, 3, 0, 1, 2)
-        
-        control_layout.addWidget(grp_guinier)
-        
-        # 3. Mass Settings
-        grp_mass = QGroupBox("3. Molecular Weight")
-        lay_mass = QGridLayout(grp_mass)
-        self.expected_mw_inp = QLineEdit()
-        self.expected_mw_inp.setPlaceholderText("e.g. 66.5")
-        lay_mass.addWidget(QLabel("Expected MW (kDa):"), 0, 0)
-        lay_mass.addWidget(self.expected_mw_inp, 0, 1)
-        
-        self.btn_calc_oligo = QPushButton("Calculate State")
-        self.btn_calc_oligo.setStyleSheet(self.btn_style_normal)
-        self.btn_calc_oligo.clicked.connect(self.update_oligomer_states)
-        lay_mass.addWidget(self.btn_calc_oligo, 1, 0, 1, 2)
-        
-        control_layout.addWidget(grp_mass)
-
-        # 4. View Controls
-        grp_tools = QGroupBox("4. View Controls")
-        lay_tools = QVBoxLayout(grp_tools)
-        
-        btn_layout = QHBoxLayout()
-        self.btn_raw = QPushButton("Raw")
-        self.btn_raw.setCheckable(True)
-        self.btn_raw.setChecked(True)
-        self.btn_raw.clicked.connect(lambda: self.set_view_mode(False))
-        
-        self.btn_super = QPushButton("Superimpose")
-        self.btn_super.setCheckable(True)
-        self.btn_super.clicked.connect(lambda: self.set_view_mode(True))
-        
-        self.view_group = QButtonGroup(self)
-        self.view_group.addButton(self.btn_raw)
-        self.view_group.addButton(self.btn_super)
-        
-        btn_layout.addWidget(self.btn_raw)
-        btn_layout.addWidget(self.btn_super)
-        lay_tools.addLayout(btn_layout)
-
-        self.chk_log = QCheckBox("Log-Log Plot")
-        self.chk_log.clicked.connect(self.update_plots)
-        lay_tools.addWidget(self.chk_log)
-
-        # --- RESTORED AVERAGING BUTTON ---
-        self.btn_average = QPushButton("Average Checked Files")
-        self.btn_average.setStyleSheet(self.btn_style_normal)
-        self.btn_average.clicked.connect(self.average_normalized_files)
-        lay_tools.addWidget(self.btn_average)
-        
-        self.btn_save = QPushButton("Save Full Report")
-        self.btn_save.clicked.connect(self.save_full_analysis)
-        lay_tools.addWidget(self.btn_save)
-        
-        control_layout.addWidget(grp_tools)
-        
-        control_layout.addStretch()
-
-        # 5. Quit / Reset
-        hbox_utils = QHBoxLayout()
-        self.btn_reset = QPushButton("Reset")
-        self.btn_reset.clicked.connect(self.reset_all)
-        self.btn_quit = QPushButton("Quit")
-        self.btn_quit.setStyleSheet(self.btn_style_quit)
-        self.btn_quit.clicked.connect(self.close)
-        
-        hbox_utils.addWidget(self.btn_reset)
-        hbox_utils.addWidget(self.btn_quit)
-        control_layout.addLayout(hbox_utils)
-        
-        top_layout.addWidget(control_frame, stretch=0)
-
-        # --- RIGHT TABS ---
-        self.right_tabs = QTabWidget()
-        self.right_tabs.addTab(self.canvas_guinier, "Guinier Fit")
-        self.right_tabs.addTab(self.canvas_kratky, "Kratky")
-        top_layout.addWidget(self.right_tabs, stretch=3)
-
-        main_layout.addLayout(top_layout, stretch=6)
-
-        # --- TABLE RESULTS ---
-        self.table = QTableWidget()
-        self.table.setColumnCount(9)
-        self.table.setHorizontalHeaderLabels([
-            "File", "Rg (Å)", "I(0)", "MW (kDa)", "State", 
-            "qmin index", "qmax index", "qmin·Rg", "qmax·Rg"
-        ])
+        self.tabs = PlotTabs(self._show_cursor, TABS)
+        self.table = QTableWidget(0, len(COLUMNS))
+        self.table.setHorizontalHeaderLabels(COLUMNS)
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeToContents)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        main_layout.addWidget(self.table, stretch=2)
+        header.setSortIndicator(-1, Qt.AscendingOrder)      # order of loading until a title is clicked
+        self.table.setTextElideMode(Qt.ElideLeft)
+        self.table.itemChanged.connect(self._on_check)
+        self.table.itemSelectionChanged.connect(self._on_selection)
 
-        self.status_bar = QStatusBar()
-        self.setStatusBar(self.status_bar)
+        splitter = QSplitter(Qt.Vertical)
+        splitter.addWidget(self.tabs)
+        splitter.addWidget(self.table)
+        splitter.setSizes([650, 210])
+        splitter.setCollapsible(0, False)
+        layout.addWidget(self._build_controls())
+        layout.addWidget(splitter, stretch=1)
 
-        self.canvas_saxs.mpl_connect('motion_notify_event', self.update_cursor)
-        self.canvas_guinier.mpl_connect('motion_notify_event', self.update_cursor)
-        self.canvas_kratky.mpl_connect('motion_notify_event', self.update_cursor)
-        
-        self.set_view_mode(False)
+    def _build_controls(self):
+        panel = QFrame()
+        panel.setFixedWidth(270)
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(4, 0, 4, 0)
+        box.setSpacing(5)
 
-    def update_cursor(self, event):
-        if event.inaxes:
-            x, y = event.xdata, event.ydata
-            self.status_bar.showMessage(f"Cursor: x={x:.4f}, y={y:.4e}")
-        else:
-            self.status_bar.clearMessage()
+        def button(text, slot, role=None):
+            b = QPushButton(text)
+            b.clicked.connect(lambda: slot())
+            return set_role(b, role) if role else b
 
-    # --- LOGIC: FILE HANDLING ---
+        def add_row(*widgets):
+            row = QHBoxLayout()
+            for w in widgets:
+                row.addWidget(QLabel(w) if isinstance(w, str) else w)
+            box.addLayout(row)
 
-    def add_file_to_list(self, full_path):
-        filename = os.path.basename(full_path)
-        if filename in self.file_map: return False
+        def section(text):
+            box.addSpacing(8)
+            box.addWidget(QLabel(f"<b>{text}</b>"))
 
-        data = _read_dat_file(full_path)
-        if data is None: return False
+        box.addWidget(button("Add .dat Files", self._browse_files))
+        self.unit_combo = QComboBox()
+        self.unit_combo.addItems(UNITS)
+        self.unit_combo.activated.connect(self._on_unit_changed)
+        add_row("q unit in files:", self.unit_combo)
+        self.files_label = set_role(QLabel(), "hint")
+        self.files_label.setWordWrap(True)
+        box.addWidget(self.files_label)
+        add_row(button("Check All", lambda: self._check_all(True), "secondary"),
+                button("None", lambda: self._check_all(False), "secondary"))
+        self.remove_button = button("Remove Selected", self._remove_selected, "secondary")
+        box.addWidget(self.remove_button)
 
-        converted = False
-        if np.max(data[:,0]) > 3.0:
-            data[:,0] *= 0.1 
-            converted = True
+        section("View")
+        self.raw_button, self.super_button = QPushButton("Raw"), QPushButton("Superimpose")
+        for b in (self.raw_button, self.super_button):
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            b.clicked.connect(lambda: self._draw())
+        self.raw_button.setChecked(True)
+        add_row(self.raw_button, self.super_button)
+        self.log_q_checkbox = QCheckBox("Curves: log(I) vs log(q)")
+        self.log_q_checkbox.toggled.connect(lambda: self._draw())
+        box.addWidget(self.log_q_checkbox)
 
-        self.file_map[filename] = {'path': full_path, 'data': data}
-        
-        item = QListWidgetItem(filename)
-        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-        item.setCheckState(Qt.Checked)
-        item.setData(Qt.UserRole, full_path) 
-        self.list_widget.addItem(item)
-        
-        return converted
+        section("Guinier range (index)")
+        self.selected_label = set_role(QLabel(), "hint")
+        self.selected_label.setWordWrap(True)
+        box.addWidget(self.selected_label)
+        self.qmin_entry, self.qmax_entry = QLineEdit(), QLineEdit()
+        for entry in (self.qmin_entry, self.qmax_entry):
+            entry.returnPressed.connect(lambda: self._refine_selected())
+        add_row("qmin", self.qmin_entry, "qmax", self.qmax_entry)
+        self.refine_button = button("Refine Selected", self._refine_selected)
+        self.auto_button = button("Auto", self._auto_selected, "secondary")
+        add_row(self.refine_button, self.auto_button)
+
+        section("Molecular weight")
+        self.limit = MwLimitRow()
+        self.limit.setToolTip("8/Rg and log(I0/I(q)) are calculated for each file. "
+                              "The value shown is the one of the selected file.")
+        self.limit.changed.connect(self._update)
+        box.addWidget(self.limit)
+        self.monomer_entry = QLineEdit()
+        self.monomer_entry.editingFinished.connect(self._update)
+        add_row("MW from sequence (kDa)", self.monomer_entry)
+
+        section("Output")
+        self.average_button = button("Average Checked Files", self._average)
+        self.save_button = button("Save Full Report", self._save_report)
+        box.addWidget(self.average_button)
+        box.addWidget(self.save_button)
+        self.saved_label = set_role(QLabel(), "hint")
+        self.saved_label.setWordWrap(True)
+        box.addWidget(self.saved_label)
+
+        box.addStretch()
+        add_row(button("Reset", self._reset, "secondary"), button("Quit", self.close, "danger"))
+        self.coord_label = set_role(QLabel(), "hint")
+        self.coord_label.setAlignment(Qt.AlignCenter)
+        box.addWidget(self.coord_label)
+        return panel
+
+    def _show_cursor(self, event):
+        self.coord_label.setText(cursor_text(event))
+
+    # --- Files ---
+
+    def dragEnterEvent(self, event):
+        if self._dropped_files(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        event.acceptProposedAction()
+        self.add_files(self._dropped_files(event))
+
+    @staticmethod
+    def _dropped_files(event):
+        paths = [u.toLocalFile() for u in event.mimeData().urls()]
+        return [p for p in paths if p.lower().endswith(".dat")]
 
     def _browse_files(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "Select Dat Files", "", "Data (*.dat)")
-        converted_count = 0
-        for f in files:
-            was_converted = self.add_file_to_list(f)
-            if was_converted:
-                converted_count += 1
-        
-        if converted_count > 0:
-            QMessageBox.information(self, "Unit Conversion", 
-                                  f"{converted_count} file(s) detected in nm⁻¹ and converted to Å⁻¹.")
+        paths, _ = QFileDialog.getOpenFileNames(self, "Select Data Files", "", "Data Files (*.dat)")
+        if paths:
+            self.add_files(paths)
 
-    def reset_all(self):
-        self.list_widget.clear()
-        self.file_map.clear()
-        self.results.clear()
-        self.table.setRowCount(0)
-        self.ax_saxs.clear()
-        self.ax_guinier.clear()
-        self.ax_resid.clear()
-        self.ax_kratky.clear()
-        self.canvas_saxs.draw()
-        self.canvas_guinier.draw()
-        self.canvas_kratky.draw()
-        self.status_bar.showMessage("Ready")
-
-    # --- LOGIC: PROCESSING ---
-
-    def run_auto_process_sexier(self):
-        """Runs the Sexier Auto-Search algorithm on all files."""
-        # Visual Update
-        self.btn_process_all.setText("Processing...")
-        self.btn_process_all.setStyleSheet(self.btn_style_processing)
-        self.btn_process_all.setEnabled(False)
-        QApplication.processEvents()
-
-        try:
-            for i in range(self.list_widget.count()):
-                item = self.list_widget.item(i)
-                filename = item.text()
-                data = self.file_map[filename]['data']
-                q, I = data[:,0], data[:,1]
-                
-                res = _sexier_auto_search(q, I)
-                
-                if res:
-                    self._calculate_derived_params(filename, res)
-                    self.results[filename] = res
-                else:
-                    self.results[filename] = {'error': 'Fit failed'}
-            
-            self.update_table()
-            self.update_plots()
-        
-        finally:
-            # Always reset button
-            self.btn_process_all.setText("Auto-Process")
-            self.btn_process_all.setStyleSheet(self.btn_style_process)
-            self.btn_process_all.setEnabled(True)
-
-    def refine_selected_file(self):
-        items = self.list_widget.selectedItems()
-        if not items: 
-            QMessageBox.information(self, "Info", "Please select a file name in the list first.")
-            return
-        
-        filename = items[0].text()
-        try:
-            s_idx = int(self.manual_start_inp.text())
-            e_idx = int(self.manual_end_inp.text())
-        except ValueError:
-            QMessageBox.warning(self, "Input Error", "Indices must be integers.")
-            return
-
-        data = self.file_map[filename]['data']
-        q, I = data[:,0], data[:,1]
-        
-        res = _perform_guinier_fit_manual(q, I, s_idx, e_idx)
-        if res:
-            self._calculate_derived_params(filename, res)
-            self.results[filename] = res
-            self.update_table()
-            self.update_plots()
-        else:
-            QMessageBox.warning(self, "Fit Failed", "Invalid range or positive slope.")
-
-    def average_normalized_files(self):
-        """Averages the normalized (I/I0) intensity of all checked files."""
-        # 1. Gather valid checked files
-        valid_indices = []
-        for i in range(self.list_widget.count()):
-            if self.list_widget.item(i).checkState() == Qt.Checked:
-                filename = self.list_widget.item(i).text()
-                if filename in self.results and 'i0' in self.results[filename] and self.results[filename]['i0'] > 0:
-                    valid_indices.append(i)
-        
-        if not valid_indices:
-            QMessageBox.warning(self, "Error", "No valid checked files found (must be processed with I0).")
-            return
-
-        # 2. Master Q-axis (take from first valid file)
-        first_item = self.list_widget.item(valid_indices[0])
-        first_file = first_item.text()
-        master_q = self.file_map[first_file]['data'][:, 0]
-        
-        sum_I_norm = np.zeros_like(master_q)
-        count = 0
-        
-        # 3. Interpolate and Sum
-        for idx in valid_indices:
-            filename = self.list_widget.item(idx).text()
-            data = self.file_map[filename]['data']
-            res = self.results[filename]
-            
-            q_curr = data[:, 0]
-            i_curr = data[:, 1]
-            i0 = res['i0']
-            
-            i_norm = i_curr / i0
-            
-            # Interpolate onto master_q
-            i_interp = np.interp(master_q, q_curr, i_norm, left=0, right=0)
-            sum_I_norm += i_interp
-            count += 1
-            
-        avg_I = sum_I_norm / count
-        
-        # 4. Save
-        default_name = "Averaged_Normalized_Curves.dat"
-        file_path, _ = QFileDialog.getSaveFileName(self, "Save Averaged Data", default_name, "Data Files (*.dat)")
-        if file_path:
-            try:
-                header = f"q(A-1)\tI_norm_avg\t(Averaged from {count} files)"
-                np.savetxt(file_path, np.column_stack((master_q, avg_I, np.zeros_like(avg_I))), header=header, fmt='%.6e', delimiter='\t')
-                QMessageBox.information(self, "Success", f"Saved to:\n{file_path}")
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Could not save file:\n{e}")
-
-    def update_oligomer_states(self):
-        for filename, res in self.results.items():
-            if 'mw' in res:
-                try:
-                    expected_mw = float(self.expected_mw_inp.text()) * 1000 
-                    if expected_mw > 0:
-                        n = res['mw'] / expected_mw
-                        res['state_str'] = f"{n:.1f} ({int(round(n))}-mer)"
-                    else:
-                        res['state_str'] = "-"
-                except:
-                    res['state_str'] = "-"
-        self.update_table()
-
-    def _calculate_derived_params(self, filename, res):
-        data = self.file_map[filename]['data']
-        mw = _estimate_molecular_weight(data[:,0], data[:,1], res['i0'], res['rg'])
-        res['mw'] = mw
-        
-        try:
-            expected_mw = float(self.expected_mw_inp.text()) * 1000 
-            if expected_mw > 0:
-                n = mw / expected_mw
-                res['state_str'] = f"{n:.1f} ({int(round(n))}-mer)"
-            else:
-                res['state_str'] = "-"
-        except:
-            res['state_str'] = "-"
-
-    # --- LOGIC: UI UPDATES ---
-
-    def on_file_selected(self):
-        items = self.list_widget.selectedItems()
-        if not items:
-            self.lbl_selected_file.setText("No file selected")
-            self.manual_start_inp.setText("")
-            self.manual_end_inp.setText("")
-            return
-
-        filename = items[0].text()
-        self.lbl_selected_file.setText(f"Editing: {filename}")
-
-        if filename in self.results and 'start_idx' in self.results[filename]:
-            res = self.results[filename]
-            self.manual_start_inp.setText(str(res['start_idx']))
-            self.manual_end_inp.setText(str(res['end_idx']))
-        else:
-            self.manual_start_inp.setText("10")
-            self.manual_end_inp.setText("50")
-
-    def on_check_changed(self, item):
-        self.update_plots()
-
-    def set_view_mode(self, normalized):
-        self.view_normalized = normalized
-        if normalized:
-            self.btn_super.setStyleSheet(self.btn_style_active)
-            self.btn_raw.setStyleSheet(self.btn_style_normal)
-        else:
-            self.btn_raw.setStyleSheet(self.btn_style_active)
-            self.btn_super.setStyleSheet(self.btn_style_normal)
-        self.update_plots()
-
-    def update_table(self):
-        self.table.setRowCount(0)
-        self.table.setSortingEnabled(False)
-        
-        for i in range(self.list_widget.count()):
-            item = self.list_widget.item(i)
-            filename = item.text()
-            
-            if filename not in self.results: continue
-            res = self.results[filename]
-            
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            
-            self.table.setItem(row, 0, QTableWidgetItem(filename))
-            
-            if 'error' in res:
-                self.table.setItem(row, 1, QTableWidgetItem("Failed"))
+    def add_files(self, paths):
+        known, problems = {c.path for c in self.curves}, []
+        for path in map(os.path.abspath, paths):
+            if path in known:
                 continue
+            try:
+                curve = Curve(path)
+            except (OSError, ValueError) as e:
+                problems.append(str(e))
+                continue
+            curve.set_unit(self.unit_combo.currentText())
+            known.add(path)
+            self.curves.append(curve)
+        self._name_curves()
+        self._update()
+        if problems:
+            QMessageBox.warning(self, "Some files could not be read", "\n".join(problems[:15]))
 
-            self.table.setItem(row, 1, QTableWidgetItem(f"{res['rg']:.2f}"))
-            self.table.setItem(row, 2, QTableWidgetItem(f"{res['i0']:.2e}"))
-            self.table.setItem(row, 3, QTableWidgetItem(f"{res['mw']/1000:.1f}")) 
-            self.table.setItem(row, 4, QTableWidgetItem(res.get('state_str', '-')))
-            
-            self.table.setItem(row, 5, QTableWidgetItem(f"{res['start_idx']}"))
-            self.table.setItem(row, 6, QTableWidgetItem(f"{res['end_idx']}"))
-            
-            self.table.setItem(row, 7, QTableWidgetItem(f"{res['qmin_rg']:.2f}"))
-            self.table.setItem(row, 8, QTableWidgetItem(f"{res['qmax_rg']:.2f}"))
+    def _name_curves(self):
+        """Names of the curves, with the folder when two files have the same name, and colours."""
+        names = [os.path.basename(c.path) for c in self.curves]
+        n = len(self.curves)
+        colors = matplotlib.colormaps['tab10'].colors if n <= 10 else matplotlib.colormaps['turbo'](
+            np.linspace(0.03, 0.97, n))
+        for k, c in enumerate(self.curves):
+            c.color = matplotlib.colors.to_hex(colors[k])
+            c.name = names[k]
+            if names.count(c.name) > 1:
+                same = [os.path.dirname(o.path) for o, name in zip(self.curves, names) if name == c.name]
+                c.name = os.path.join(self._distinct_folder(os.path.dirname(c.path), same), c.name)
 
+    @staticmethod
+    def _distinct_folder(folder, folders):
+        """Shortest end of this folder that is different from the other ones."""
+        parts = folder.split(os.sep)
+        for k in range(1, len(parts) + 1):
+            end = parts[-k:]
+            if sum(f.split(os.sep)[-k:] == end for f in folders) == 1:
+                return os.sep.join(end)
+        return folder
+
+    def _on_unit_changed(self):
+        for c in self.curves:
+            c.set_unit(self.unit_combo.currentText())
+        self._update()
+
+    def _selected(self):
+        """The selected curves."""
+        rows = {item.row() for item in self.table.selectedItems()}
+        return [self.table.item(r, 0).data(Qt.UserRole) for r in sorted(rows)]
+
+    def _remove_selected(self):
+        removed = self._selected()
+        self.curves = [c for c in self.curves if c not in removed]
+        self._name_curves()
+        self._update()
+
+    def _check_all(self, checked):
+        for c in self.curves:
+            c.checked = checked
+        self._update()
+
+    def _on_check(self, item):
+        if item.column() == 0:
+            item.data(Qt.UserRole).checked = item.checkState() == Qt.Checked
+            self._enable_buttons()
+            self._draw()
+
+    def _on_selection(self):
+        self._show_selected()
+        self._draw()
+
+    # --- Guinier ---
+
+    def _refine_selected(self):
+        selected = self._selected()
+        if not selected:
+            return
+        try:
+            imin, imax = int(self.qmin_entry.text()), int(self.qmax_entry.text())
+        except ValueError:
+            QMessageBox.warning(self, "Guinier range", "qmin and qmax must be integers.")
+            return
+        problems = []
+        for c in selected:
+            try:
+                c.refine(imin, imax)
+            except ValueError as e:
+                problems.append(f"{c.name}: {e}")
+        self._update()
+        if problems:
+            QMessageBox.warning(self, "Guinier", "\n".join(problems))
+
+    def _auto_selected(self):
+        for c in self._selected():
+            c.find_region()
+        self._update()
+
+    # --- Display ---
+
+    def _monomer(self):
+        """MW of the sequence in Da, or None."""
+        try:
+            return max(float(self.monomer_entry.text().replace(',', '.')) * 1000, 0) or None
+        except ValueError:
+            return None
+
+    def _update(self):
+        """Calculates the MW again, then updates the table, the labels and the plots."""
+        fitted = [c for c in self.curves if c.fit]
+        manual = None
+        if self.limit.is_manual() and fitted:
+            longest = max(fitted, key=lambda c: c.q[-1])
+            manual = self.limit.update_value(longest.q, longest.i, longest.fit)
+        for c in fitted:
+            c.update_mw(self.limit.combo.currentText(), manual)
+        self._fill_table()
+        self._show_selected()
+        self.saved_label.setText("")
+        converted = sum(c.q[-1] < 0.5 * c.raw[-1, 0] for c in self.curves)
+        text = f"{len(self.curves)} file(s)"
+        if converted:
+            text += f", {converted} converted from nm⁻¹"
+        failed = len(self.curves) - len(fitted)
+        if failed:
+            text += f"\nNo Guinier region for {failed} file(s)"
+        self.files_label.setText(text if self.curves else "Drag and drop files here")
+        self._draw()
+
+    def _fill_table(self):
+        selected, monomer = self._selected(), self._monomer()
+        self.table.blockSignals(True)
+        self.table.setSortingEnabled(False)
+        self.table.setRowCount(len(self.curves))
+        for row, c in enumerate(self.curves):
+            item = QTableWidgetItem(c.name)
+            swatch = QPixmap(12, 12)
+            swatch.fill(QColor(c.color))
+            icon = QIcon(swatch)
+            icon.addPixmap(swatch, QIcon.Selected)      # same colour when the row is selected
+            item.setIcon(icon)
+            item.setData(Qt.UserRole, c)
+            item.setToolTip(c.path)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if c.checked else Qt.Unchecked)
+            self.table.setItem(row, 0, item)
+            for column, (text, value) in enumerate(self._cells(c, monomer), start=1):
+                self.table.setItem(row, column, NumberItem(text, value))
         self.table.setSortingEnabled(True)
+        self.table.clearSelection()
+        for row in range(self.table.rowCount()):
+            if self.table.item(row, 0).data(Qt.UserRole) in selected:
+                for column in range(len(COLUMNS)):
+                    self.table.item(row, column).setSelected(True)
+        self.table.blockSignals(False)
+        self._enable_buttons()
 
-    def update_plots(self):
-        self.ax_saxs.clear()
-        self.ax_guinier.clear()
-        self.ax_resid.clear()
-        self.ax_kratky.clear()
-        
-        colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
-        is_log_log = self.chk_log.isChecked()
+    @staticmethod
+    def _cells(c, monomer):
+        """(text, value for sorting) of the columns after the name."""
+        f = c.fit
+        if not f:
+            return [("no Guinier", -1)] + [("", -1)] * (len(COLUMNS) - 2)
+        return [
+            (f"{f.rg:.2f} ± {f.rg_err:.2f}", f.rg), (f"{f.i0:.3e}", f.i0),
+            (f"{c.mw / 1000:.1f}", c.mw), (f"{c.mw_porod / 1000:.1f}" if c.mw_porod else "-", c.mw_porod),
+            (oligomer_state(c.mw, monomer), c.mw), (str(f.imin), f.imin), (str(f.imax), f.imax),
+            (f"{f.qmin_rg:.2f}", f.qmin_rg), (f"{f.qmax_rg:.2f}", f.qmax_rg), (f"{f.r2:.4f}", f.r2)]
 
-        for i in range(self.list_widget.count()):
-            item = self.list_widget.item(i)
-            if item.checkState() != Qt.Checked: continue
-            
-            filename = item.text()
-            if filename not in self.file_map: continue
-            
-            data = self.file_map[filename]['data']
-            q, I = data[:,0], data[:,1]
-            color = colors[i % len(colors)]
-            
-            # 1. SAXS Plot
-            y_plot = I
-            if self.view_normalized and filename in self.results and 'i0' in self.results[filename]:
-                y_plot = I / self.results[filename]['i0']
-            
-            self.ax_saxs.plot(q, y_plot, label=filename, color=color, alpha=0.8)
-            
-            # 2. Analysis Plots
-            if filename in self.results and 'rg' in self.results[filename]:
-                res = self.results[filename]
-                
-                # Guinier
-                x_g = res['q_sq_data']
-                y_g = res['ln_I_data']
-                fit = res['slope'] * x_g + res['intercept']
-                
-                self.ax_guinier.plot(x_g, y_g, '.', color=color)
-                self.ax_guinier.plot(x_g, fit, '-', color=color)
-                self.ax_resid.plot(x_g, y_g - fit, 'o-', ms=2, color=color)
-                
-                # Kratky
-                rg_curr = res['rg']
-                i0_curr = res['i0']
-                qk = q * rg_curr
-                ik = (qk**2) * (I / i0_curr)
-                
-                self.ax_kratky.plot(qk, ik, color=color, label=filename)
+    def _show_selected(self):
+        """Guinier range and MW limit of the selected file."""
+        selected = self._selected()
+        self._enable_buttons()
+        if not selected:
+            self.selected_label.setText("Click on a file in the table")
+            self.qmin_entry.clear()
+            self.qmax_entry.clear()
+            self.limit.clear()
+            return
+        self.selected_label.setText(breakable(selected[0].name) if len(selected) == 1
+                                    else f"{len(selected)} files")
+        fit = selected[0].fit
+        self.qmin_entry.setText(str(fit.imin) if fit else "")
+        self.qmax_entry.setText(str(fit.imax) if fit else "")
+        if fit and not self.limit.is_manual():
+            self.limit.update_value(selected[0].q, selected[0].i, fit)
 
-        # Formatting
-        self.ax_saxs.set_xlabel("q (Å⁻¹)")
-        self.ax_saxs.set_ylabel("Intensity")
-        self.ax_saxs.set_yscale("log")
-        if is_log_log: self.ax_saxs.set_xscale("log")
-        else: self.ax_saxs.set_xscale("linear")
-        self.ax_saxs.grid(True, alpha=0.3)
-        
-        # Legend Check
-        handles, labels = self.ax_saxs.get_legend_handles_labels()
-        if handles and self.list_widget.count() < 10: 
-            self.ax_saxs.legend(fontsize='small')
+    def _enable_buttons(self):
+        selected = bool(self._selected())
+        for b in (self.remove_button, self.refine_button, self.auto_button):
+            b.setEnabled(selected)
+        self.average_button.setEnabled(sum(c.checked and c.fit is not None for c in self.curves) > 1)
+        self.save_button.setEnabled(any(c.fit for c in self.curves))
 
-        self.ax_guinier.set_ylabel("ln(I)")
-        self.ax_guinier.set_title("Guinier Fits")
-        self.ax_resid.set_xlabel("q²")
-        self.ax_resid.set_ylabel("Res")
-        self.ax_resid.axhline(0, c='k', lw=1)
-        
-        self.ax_kratky.set_xlabel("q·Rg")
-        self.ax_kratky.set_ylabel("(qRg)² I/I0")
-        self.ax_kratky.set_title("Dimensionless Kratky")
-        self.ax_kratky.axhline(1.1, ls='--', c='gray')
-        self.ax_kratky.axvline(1.73, ls='--', c='gray')
-        self.ax_kratky.set_xlim(0, 6)
-        self.ax_kratky.set_ylim(0, 3.5)
+    def _view(self, **changes):
+        selected = self._selected()
+        return dict(dict(
+            curves=[c for c in self.curves if c.checked],
+            selected=selected[0] if len(selected) == 1 and selected[0].checked else None,
+            normalized=self.super_button.isChecked(), log_q=self.log_q_checkbox.isChecked(),
+            legend=True), **changes)
 
-        self.canvas_saxs.draw()
-        self.canvas_guinier.draw()
-        self.canvas_kratky.draw()
+    def _draw(self):
+        self.tabs.show_result(self._view() if any(c.checked for c in self.curves) else None)
 
-    def save_full_analysis(self):
-        parent_dir = QFileDialog.getExistingDirectory(self, "Select Parent Directory for Output")
-        if not parent_dir: return
-        
-        counter = 1
-        while True:
-            folder_name = f"SAXSting-{counter:02d}"
-            out_dir = os.path.join(parent_dir, folder_name)
-            if not os.path.exists(out_dir):
-                os.makedirs(out_dir)
-                break
-            counter += 1
-        
-        self.fig_saxs.savefig(os.path.join(out_dir, "01_Comparison_Curves.png"), dpi=300)
-        self.fig_saxs.savefig(os.path.join(out_dir, "01_Comparison_Curves.svg"))
-        
-        self.fig_guinier.savefig(os.path.join(out_dir, "02_Guinier_Fits.png"), dpi=300)
-        self.fig_guinier.savefig(os.path.join(out_dir, "02_Guinier_Fits.svg"))
-        
-        self.fig_kratky.savefig(os.path.join(out_dir, "03_Kratky_Plots.png"), dpi=300)
-        self.fig_kratky.savefig(os.path.join(out_dir, "03_Kratky_Plots.svg"))
-        
-        with open(os.path.join(out_dir, "00_Results_Summary.txt"), 'w', encoding='utf-8') as f:
-            headers = [self.table.horizontalHeaderItem(i).text() for i in range(self.table.columnCount())]
-            f.write("\t".join(headers) + "\n")
-            
-            for row in range(self.table.rowCount()):
-                data = [self.table.item(row, col).text() if self.table.item(row, col) else "" for col in range(self.table.columnCount())]
-                f.write("\t".join(data) + "\n")
+    # --- Output ---
 
-        txt_dir = os.path.join(out_dir, "source_data_txt")
-        os.makedirs(txt_dir, exist_ok=True)
-        
-        for i in range(self.list_widget.count()):
-            item = self.list_widget.item(i)
-            filename = item.text()
-            if filename not in self.results or 'error' in self.results[filename]: continue
-            
-            res = self.results[filename]
-            data = self.file_map[filename]['data']
-            q, I = data[:,0], data[:,1]
-            
-            base_name = os.path.splitext(filename)[0]
-            
-            i0 = res['i0']
-            curve_data = np.column_stack((q, I, I/i0))
-            np.savetxt(os.path.join(txt_dir, f"{base_name}_Curve.txt"), curve_data, 
-                       header="q(A-1)\tI(q)\tI(q)/I0", fmt="%.6e", delimiter="\t")
-            
-            q_sq = res['q_sq_data']
-            ln_I_exp = res['ln_I_data']
-            ln_I_fit = res['slope'] * q_sq + res['intercept']
-            resid = ln_I_exp - ln_I_fit
-            guinier_data = np.column_stack((q_sq, ln_I_exp, ln_I_fit, resid))
-            np.savetxt(os.path.join(txt_dir, f"{base_name}_Guinier.txt"), guinier_data,
-                       header="q^2\tln(I_exp)\tln(I_fit)\tResiduals", fmt="%.6e", delimiter="\t")
-            
-            rg = res['rg']
-            qRg = q * rg
-            dimless_I = (qRg**2) * (I/i0)
-            kratky_data = np.column_stack((qRg, dimless_I))
-            np.savetxt(os.path.join(txt_dir, f"{base_name}_Kratky.txt"), kratky_data,
+    def _average(self):
+        used = [c for c in self.curves if c.checked and c.fit]
+        folder = os.path.dirname(used[0].path)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Averaged Data", os.path.join(folder, "Averaged_Normalized_Curves.dat"),
+            "Data Files (*.dat)")
+        if not path:
+            return
+        try:
+            mean = average_normalized([np.c_[c.q, c.i / c.fit.i0, c.err / c.fit.i0] for c in used])
+            files = "\n".join(c.path for c in used)
+            np.savetxt(path, mean, fmt="%.6e",
+                       header=f"Average of {len(used)} files, each divided by its I(0):\n{files}\n"
+                              "q (A^-1)\tI(q)/I(0)\tError")
+        except (OSError, ValueError) as e:
+            QMessageBox.critical(self, "Error", str(e))
+            return
+        self.saved_label.setText(breakable(f"Average of {len(used)} files saved in {os.path.basename(path)}"))
+
+    def _save_report(self):
+        parent = QFileDialog.getExistingDirectory(
+            self, "Select Parent Directory for Output", os.path.dirname(self.curves[0].path))
+        if not parent:
+            return
+        n = 1
+        while os.path.exists(os.path.join(parent, f"SAXSting-{n:02d}")):
+            n += 1
+        folder = os.path.join(parent, f"SAXSting-{n:02d}")
+        try:
+            os.makedirs(os.path.join(folder, "source_data_txt"))
+            self._save_plots(folder)
+            self._save_table(folder)
+            self._save_curves(os.path.join(folder, "source_data_txt"))
+        except OSError as e:
+            QMessageBox.critical(self, "Save Error", str(e))
+            return
+        self.saved_label.setText(breakable(f"Report saved in {os.path.basename(folder)}"))
+
+    def _save_plots(self, folder):
+        view = self._view(selected=None)
+        if not view['curves']:
+            return
+        for name, draw, size in (
+                ("01_Comparison_Curves", draw_curves, (8, 6)), ("02_Guinier_Fits", draw_guinier, (8, 6)),
+                ("03_Kratky_Plots", draw_kratky, (8, 6)), ("04_Vc_Integral", draw_integral, (8, 6)),
+                ("05_Overview", draw_overview, (13, 9))):
+            fig = Figure(figsize=size, layout='constrained')
+            with matplotlib.rc_context({'font.size': 10}):
+                draw(fig, view)
+                fig.savefig(os.path.join(folder, name + ".png"), dpi=200)
+                fig.savefig(os.path.join(folder, name + ".svg"))
+
+    def _save_table(self, folder):
+        monomer = self._monomer()
+        with open(os.path.join(folder, "00_Results_Summary.txt"), 'w', encoding='utf-8') as f:
+            f.write("\t".join(COLUMNS + ["q limit for MW", "Path"]) + "\n")
+            for c in self.curves:
+                cells = [text for text, _ in self._cells(c, monomer)]
+                f.write("\t".join([c.name, *cells, f"{c.limit:.3f}" if c.fit else "", c.path]) + "\n")
+
+    def _save_curves(self, folder):
+        for c in self.curves:
+            if not c.fit:
+                continue
+            # The name of the folder is part of the name when two files have the same name
+            base = os.path.join(folder, os.path.splitext(c.name.replace(os.sep, "_"))[0])
+            f = c.fit
+            np.savetxt(base + "_Curve.txt", np.c_[c.q, c.i, c.err, c.i / f.i0, c.err / f.i0],
+                       header="q(A-1)\tI(q)\tError\tI(q)/I0\tError/I0", fmt="%.6e", delimiter="\t")
+            np.savetxt(base + "_Guinier.txt", np.c_[f.q**2, f.ln_i, f.ln_fit, f.residuals],
+                       header="q^2\tln(I_exp)\tln(I_fit)\tnormalized_residuals", fmt="%.6e", delimiter="\t")
+            np.savetxt(base + "_Kratky.txt", np.c_[c.kratky()],
                        header="q*Rg\t(qRg)^2*I/I0", fmt="%.6e", delimiter="\t")
+            np.savetxt(base + "_Vc_integral.txt", np.c_[c.q, c.integral()],
+                       header="q(A-1)\tintegral(q*I/I0)", fmt="%.6e", delimiter="\t")
 
-        QMessageBox.information(self, "Saved", f"Analysis saved to:\n{out_dir}\n\n(Includes SVG plots and .txt source data)")
+    def _reset(self):
+        self.curves = []
+        self.monomer_entry.clear()
+        self._update()
+
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    app.setStyle("Fusion")
-    
-    p = app.palette()
-    p.setColor(QPalette.Window, QColor(245, 245, 245))
-    app.setPalette(p)
-    
-    w = SAXStingApp()
-    w.show()
-    sys.exit(app.exec())
+    run_standalone(SAXStingApp)

@@ -379,3 +379,29 @@ def porod(q, i, i0, rg):
     b = 12.09 * x**3 - 9.39 * x**2 + 3.03 * x + 0.29
     corrected = max(a + b * apparent, 0.0)
     return apparent, corrected, corrected / PROTEIN_A3_PER_DA
+
+
+def average_normalized(curves):
+    """
+    Weighted average of curves already divided by their I(0).
+    If all curves share the same q values they are used as they are,
+    otherwise they are interpolated on the q values of the first one.
+    Returns an (n, 3) array: q, I, error.
+    """
+    q = curves[0][:, 0]
+    same_q = all(len(c) == len(q) and np.allclose(c[:, 0], q, rtol=1e-6, atol=0) for c in curves)
+    weight_sum, value_sum = np.zeros_like(q), np.zeros_like(q)
+    for c in curves:
+        if same_q:
+            i, err = c[:, 1], c[:, 2]
+        else:
+            i = np.interp(q, c[:, 0], c[:, 1], left=np.nan, right=np.nan)
+            err = np.interp(q, c[:, 0], c[:, 2], left=np.nan, right=np.nan)
+        ok = np.isfinite(i) & np.isfinite(err) & (err > 0)
+        weight = 1 / err[ok]**2
+        weight_sum[ok] += weight
+        value_sum[ok] += i[ok] * weight
+    ok = weight_sum > 0
+    if not ok.any():
+        raise ValueError("No usable point: the frames have no positive error values.")
+    return np.c_[q[ok], value_sum[ok] / weight_sum[ok], 1 / np.sqrt(weight_sum[ok])]

@@ -148,12 +148,14 @@ def cursor_text(event):
 class PlotTabs(QTabWidget):
     """Overview + one tab per plot. Only the visible tab is drawn."""
 
-    def __init__(self, on_motion=None):
+    def __init__(self, on_motion=None, tabs=None):
+        """tabs: list of (name, drawing function, font size); by default those of one profile."""
         super().__init__()
+        self.plots = tabs or TABS
         self.result = None
         self.outdated = set()         # tabs to redraw when they are shown
         self.canvases = []
-        for name, _, _ in TABS:
+        for name, _, _ in self.plots:
             canvas = new_canvas(on_motion)
             self.canvases.append(canvas)
             self.addTab(canvas, name)
@@ -162,14 +164,14 @@ class PlotTabs(QTabWidget):
     def show_result(self, result):
         """Plots an analysis; None clears the plots."""
         self.result = result
-        self.outdated = set(range(len(TABS)))
+        self.outdated = set(range(len(self.plots)))
         self._draw_current()
 
     def _draw_current(self, *_):
         k = self.currentIndex()
         if k not in self.outdated:
             return
-        _, draw, font_size = TABS[k]
+        _, draw, font_size = self.plots[k]
         canvas = self.canvases[k]
         with matplotlib.rc_context({'font.size': font_size}):
             canvas.figure.clear()
