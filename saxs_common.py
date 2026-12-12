@@ -1,0 +1,322 @@
+"""
+saxs_common: code shared by every tool of the SAXSier suite.
+
+1. Style    : one flat look for all windows (apply_style, set_role, run_standalone)
+2. Files    : reading .dat files, q units, frame numbers
+3. Analysis : Guinier fit, automatic Guinier region, MW from Vc, Porod volume
+
+Conventions used everywhere:
+- q is in A^-1
+- Guinier ranges are given as (imin, imax), indices in the full data array,
+  with BOTH ends included.
+"""
+import os
+import re
+import sys
+from dataclasses import dataclass
+
+# matplotlib must use PySide6 even when PyQt is also installed
+os.environ['QT_API'] = 'pyside6'
+
+import numpy as np
+from scipy.integrate import cumulative_trapezoid, simpson
+from scipy.ndimage import median_filter
+from scipy.stats import linregress
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
+
+###############################################
+# 1. Style
+###############################################
+
+# Curve colours, the same in every plot
+BLUE, LIGHT_BLUE = '#0D92F4', '#77CDFF'
+RED, DARK_RED = '#F95454', '#C62E2E'
+NOTE_BG = '#F3F3E0'
+
+STYLE_SHEET = """
+QMainWindow, QDialog { background-color: #f4f5f7; }
+QLabel { color: #1f2933; font-size: 12px; }
+QLabel[role="title"] { font-size: 18px; font-weight: bold; }
+QLabel[role="hint"] { color: #616e7c; }
+QFrame[role="card"] { background-color: #ffffff; border: none; border-radius: 6px; }
+
+QPushButton {
+    background-color: #0078d7; color: #ffffff;
+    border: none; border-radius: 4px;
+    padding: 7px 10px; font-size: 13px;
+}
+QPushButton:hover { background-color: #1a88e0; }
+QPushButton:pressed { background-color: #005a9e; }
+
+QPushButton[role="secondary"], QPushButton[checkable="true"] { background-color: #e1e5ea; color: #1f2933; }
+QPushButton[role="secondary"]:hover, QPushButton[checkable="true"]:hover { background-color: #d2d8df; }
+QPushButton[role="secondary"]:pressed { background-color: #c0c8d1; }
+QPushButton:checked, QPushButton:checked:hover { background-color: #0078d7; color: #ffffff; }
+
+QPushButton[role="danger"] { background-color: #d64545; }
+QPushButton[role="danger"]:hover { background-color: #e05a5a; }
+QPushButton[role="danger"]:pressed { background-color: #ab2b2b; }
+
+QPushButton:disabled { background-color: #e9ecef; color: #9aa5b1; }
+
+/* Small arrow buttons */
+QPushButton[text="<"], QPushButton[text=">"],
+QPushButton[text="<<"], QPushButton[text=">>"] { padding: 7px 2px; font-weight: bold; }
+
+QTabWidget::pane { border: none; }
+QTabBar::tab {
+    background-color: #e1e5ea; color: #1f2933; border: none;
+    padding: 6px 12px; margin-right: 2px; font-size: 12px;
+    border-top-left-radius: 4px; border-top-right-radius: 4px;
+}
+QTabBar::tab:selected { background-color: #ffffff; color: #0078d7; font-weight: bold; }
+
+QLineEdit {
+    background-color: #ffffff; color: #1f2933;
+    border: 1px solid #cbd2d9; border-radius: 4px; padding: 4px;
+}
+QLineEdit:focus { border-color: #0078d7; }
+
+QGroupBox {
+    background-color: #ffffff; border: none; border-radius: 6px;
+    margin-top: 20px; padding-top: 4px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin; subcontrol-position: top left;
+    padding: 2px; color: #1f2933;
+}
+"""
+
+
+def apply_style(app):
+    """Gives the application the flat look of the suite (always light, even in macOS dark mode)."""
+    app.setStyle("Fusion")
+    hints = app.styleHints()
+    if hasattr(hints, 'setColorScheme'):  # Qt >= 6.8
+        hints.setColorScheme(Qt.ColorScheme.Light)
+    app.setStyleSheet(STYLE_SHEET)
+
+
+def set_role(widget, role):
+    """
+    Chooses the look of a widget and returns it.
+    Buttons: 'secondary' (reset, navigation) or 'danger' (quit); no role = main action (blue).
+    Labels : 'title' or 'hint'.   Frames: 'card'.
+    """
+    widget.setProperty('role', role)
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    return widget
+
+
+def run_standalone(window_class):
+    """Runs one tool on its own, with the same look as from the launcher."""
+    app = QApplication(sys.argv)
+    apply_style(app)
+    window = window_class()
+    window.show()
+    sys.exit(app.exec())
+
+
+###############################################
+# 2. Files
+###############################################
+
+def read_dat(path):
+    """
+    Reads q, I, error from a .dat file and returns an (n, 3) array.
+    Headers, footers and NaN/inf lines are skipped. q is NOT converted.
+    Raises ValueError if the file holds no usable line.
+    """
+    rows = []
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) < 3 or parts[0].startswith('#'):
+                continue
+            try:
+                row = [float(x) for x in parts[:3]]
+            except ValueError:
+                continue
+            if np.all(np.isfinite(row)):
+                rows.append(row)
+    if not rows:
+        raise ValueError(f"No usable data in {os.path.basename(path)}")
+    return np.array(rows)
+
+
+def is_nm(q):
+    """True if q looks like nm^-1 (maximum above 2)."""
+    return np.max(q) > 2.0
+
+
+def to_angstrom(data):
+    """Returns (data with q in A^-1, True if it had to be converted from nm^-1)."""
+    if not is_nm(data[:, 0]):
+        return data, False
+    data = data.copy()
+    data[:, 0] /= 10.0
+    return data, True
+
+
+def parse_frame_number(filename):
+    """Frame number of a file: the number in {braces}, otherwise the last number of the name."""
+    match = re.search(r'\{(\d+)\}', filename)
+    if match:
+        return int(match.group(1))
+    numbers = re.findall(r'\d+', filename)
+    return int(numbers[-1]) if numbers else None
+
+
+###############################################
+# 3. Analysis
+###############################################
+
+@dataclass
+class GuinierFit:
+    imin: int            # first and last index of the range, both included
+    imax: int
+    rg: float
+    rg_err: float
+    i0: float
+    i0_err: float
+    r2: float
+    slope: float
+    intercept: float
+    qmin_rg: float
+    qmax_rg: float
+    q: np.ndarray          # points used in the fit (I > 0 only)
+    ln_i: np.ndarray
+    ln_fit: np.ndarray
+    residuals: np.ndarray  # (ln I - fit) / sigma(ln I); NaN where the error is not > 0
+
+
+def guinier_fit(q, i, err, imin, imax):
+    """
+    Fits ln I = ln I0 - (Rg^2/3) q^2 between indices imin and imax (both included).
+    Raises ValueError with a readable message if the fit is not possible.
+    """
+    if not 0 <= imin < imax < len(q):
+        raise ValueError(f"Guinier range {imin}-{imax} is outside the data (0-{len(q) - 1}).")
+    part = slice(imin, imax + 1)
+    ok = i[part] > 0
+    if np.count_nonzero(ok) < 3:
+        raise ValueError("Not enough points with I > 0 in the Guinier range.")
+    qf, yf, ef = q[part][ok], i[part][ok], err[part][ok]
+    ln_i = np.log(yf)
+    res = linregress(qf**2, ln_i)
+    if not res.slope < 0:
+        raise ValueError("Guinier fit failed: the slope is not negative.")
+
+    rg, i0 = np.sqrt(-3 * res.slope), np.exp(res.intercept)
+    ln_fit = res.slope * qf**2 + res.intercept
+    # sigma(ln I) = sigma(I) / I
+    sigma = np.where(ef > 0, ef, np.nan) / yf
+    return GuinierFit(
+        imin=imin, imax=imax,
+        rg=rg, rg_err=1.5 * res.stderr / rg,      # Rg = sqrt(-3 s)  ->  dRg = 3 ds / (2 Rg)
+        i0=i0, i0_err=i0 * res.intercept_stderr,
+        r2=res.rvalue**2, slope=res.slope, intercept=res.intercept,
+        qmin_rg=q[imin] * rg, qmax_rg=q[imax] * rg,
+        q=qf, ln_i=ln_i, ln_fit=ln_fit, residuals=(ln_i - ln_fit) / sigma,
+    )
+
+
+def find_guinier_region(q, i, min_pts=5, max_pts=160, max_start=40,
+                        qmax_rg_range=(1.1, 1.5), qmin_rg_max=0.8):
+    """
+    Sexier's automatic search: tries every window and keeps the best score,
+    r^8 + (1 - |qmax.Rg - 1.3|).
+    Returns (imin, imax, score), or None if no window is acceptable.
+    """
+    index = np.flatnonzero(i > 0)
+    if len(index) <= min_pts:
+        return None
+    qs = q[index]
+    x, y = qs**2, np.log(i[index])
+    # Centred values keep the running sums accurate
+    xc, yc = x - x.mean(), y - y.mean()
+    sx, sy, sxx, syy, sxy = (np.concatenate(([0.0], np.cumsum(v)))
+                             for v in (xc, yc, xc * xc, yc * yc, xc * yc))
+    best = None
+    for size in range(min_pts, min(max_pts, len(qs))):
+        start = np.arange(min(max_start, len(qs) - size))
+        end = start + size
+        dx, dy = sx[end] - sx[start], sy[end] - sy[start]
+        vxx = sxx[end] - sxx[start] - dx * dx / size
+        vyy = syy[end] - syy[start] - dy * dy / size
+        vxy = sxy[end] - sxy[start] - dx * dy / size
+        with np.errstate(invalid='ignore', divide='ignore'):
+            rg = np.sqrt(-3 * vxy / vxx)
+            r2 = vxy**2 / (vxx * vyy)
+            qmax_rg = qs[end - 1] * rg
+            score = r2**4 + 1 - np.abs(qmax_rg - 1.3)
+            ok = ((qmax_rg >= qmax_rg_range[0]) & (qmax_rg <= qmax_rg_range[1])
+                  & (qs[start] * rg <= qmin_rg_max) & np.isfinite(score))
+        if not ok.any():
+            continue
+        k = int(np.argmax(np.where(ok, score, -np.inf)))
+        if best is None or score[k] > best[2]:
+            best = (int(index[k]), int(index[k + size - 1]), float(score[k]))
+    return best
+
+
+def mw_from_vc(q, i, i0, rg, q_limit=0.3):
+    """MW (Da) of a protein from the volume of correlation, integrated up to q_limit. 0 if impossible."""
+    m = q <= q_limit
+    if np.count_nonzero(m) < 2 or rg <= 0 or i0 <= 0:
+        return 0.0
+    integral = simpson(i[m] * q[m], x=q[m])
+    if integral <= 0:
+        return 0.0
+    return (i0 / integral)**2 / rg / 0.1231
+
+
+# Choices for the upper limit of the Vc integral
+LIMIT_DEFAULT, LIMIT_8RG, LIMIT_LOG, LIMIT_MANUAL = "Default (0.3)", "8/Rg", "log(I0/I(q))", "Manual"
+MW_LIMITS = [LIMIT_DEFAULT, LIMIT_8RG, LIMIT_LOG, LIMIT_MANUAL]
+
+
+def mw_q_limit(choice, q, i, i0, rg):
+    """
+    Upper q limit (A^-1) of the Vc integral for one of the automatic choices:
+    - Default      : 0.3
+    - 8/Rg         : kept between 0.1 and 0.5, as in BioXTAS RAW
+    - log(I0/I(q)) : q where log10(I0/I) reaches 2.25, kept between 0.1 and 0.5, as in RAW.
+                     Here the curve is smoothed and the FIRST crossing is used, otherwise
+                     a noisy point at high q can be picked.
+    The result never exceeds the last q of the data.
+    """
+    if choice == LIMIT_DEFAULT:
+        limit = 0.3
+    elif choice == LIMIT_8RG:
+        limit = np.clip(8 / rg, 0.1, 0.5)
+    elif choice == LIMIT_LOG:
+        below = np.flatnonzero(median_filter(i, size=21, mode='nearest') <= i0 / 10**2.25)
+        limit = np.clip(q[below[0]] if len(below) else 0.5, 0.1, 0.5)
+    else:
+        raise ValueError(f"No automatic q limit for '{choice}'")
+    return float(min(limit, q[-1]))
+
+
+def vc_integral(q, i):
+    """Running integral of q.I(q), for the Vc plot."""
+    return cumulative_trapezoid(i * q, q, initial=0)
+
+
+# Porod volume (A^3) per Dalton. 1.2 is the historical value of the suite.
+POROD_A3_PER_DA = 1.2
+
+
+def porod(q, i, i0, rg):
+    """Returns (Porod volume in A^3, MW in Da), integrated up to q = 8/Rg. (0, 0) if impossible."""
+    m = q <= 8 / rg
+    if np.count_nonzero(m) < 2:
+        return 0.0, 0.0
+    invariant = simpson(q[m]**2 * i[m], x=q[m])
+    if invariant <= 0:
+        return 0.0, 0.0
+    volume = 2 * np.pi**2 * i0 / invariant
+    return volume, volume / POROD_A3_PER_DA
