@@ -31,26 +31,21 @@ import os
 import shutil
 
 from saxs_common import (
-    BLUE, LIGHT_BLUE, RED, DARK_RED, NOTE_BG,
-    set_role, run_standalone, read_dat, is_nm, parse_frame_number,
-    guinier_fit, find_guinier_region, mw_from_vc, vc_integral,
-    MW_LIMITS, LIMIT_MANUAL, mw_q_limit,
+    BLUE, DARK_RED, UNITS, set_role, run_standalone, read_dat, convert_unit, parse_frame_number,
+    guinier_fit, find_guinier_region, mw_from_vc,
 )
+from saxs_plots import PlotTabs, MwLimitRow, new_canvas, cursor_text
 
 import numpy as np
 import matplotlib
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from matplotlib.figure import Figure
 from matplotlib.widgets import SpanSelector
 from scipy.integrate import simpson
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMessageBox, QPushButton, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
+    QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
-
-UNIT_AUTO, UNIT_A, UNIT_NM = "Auto", "Å⁻¹", "nm⁻¹"
 
 
 class FileLoadingThread(QThread):
@@ -105,98 +100,6 @@ def average_normalized(curves):
 
 
 ###############################################
-# Plots of one frame. Each function draws in the given figure (or part of a figure).
-###############################################
-
-def draw_form_factor(fig, r):
-    ax = fig.subplots()
-    ax.plot(r['q'], r['i'], c=BLUE, lw=1)
-    ax.set_yscale('log')
-    # A few points close to zero must not squash the curve towards the top
-    positive = r['i'][r['i'] > 0]
-    ax.set_ylim(np.percentile(positive, 2) / 3, positive.max() * 2)
-    ax.grid(True, alpha=0.5)
-    ax.set(title='Form Factor', xlabel='q (Å⁻¹)', ylabel='I(q)')
-
-
-def draw_guinier(fig, r):
-    fit, part = r['fit'], slice(r['fit'].imin, r['fit'].imax + 1)
-    ok = r['i'][part] > 0
-    q, i, err = r['q'][part][ok], r['i'][part][ok], r['err'][part][ok]
-    ax, ax_res = fig.subplots(2, 1, sharex=True, gridspec_kw={'height_ratios': [3, 1]})
-
-    ax.errorbar(q**2, np.log(i), yerr=err / i, fmt='o', ms=3, c=BLUE, label='exp.')
-    ax.plot(fit.q**2, fit.ln_fit, c=DARK_RED, label='Fit', zorder=3)
-    ax.set(title='Guinier', ylabel='ln I(q)')
-    ax.legend(loc='upper right')
-    ax.text(0.04, 0.05,
-            f'Rg = {fit.rg:.2f} ± {fit.rg_err:.2f} Å\nI(0) = {fit.i0:.2e}\n'
-            f'q·Rg: {fit.qmin_rg:.2f}–{fit.qmax_rg:.2f}',
-            transform=ax.transAxes, ha='left', va='bottom',
-            bbox=dict(boxstyle='round', fc=NOTE_BG, alpha=0.7))
-
-    ax_res.plot(fit.q**2, fit.residuals, 'o', ms=2, c=BLUE)
-    ax_res.axhline(0, c=DARK_RED, lw=1)
-    ax_res.set(xlabel='q² (Å⁻²)', ylabel='Res/σ')
-    ax_res.ticklabel_format(style='sci', axis='x', scilimits=(0, 0))
-
-
-def draw_kratky(fig, r):
-    fit = r['fit']
-    x = r['q'] * fit.rg
-    y = x**2 * r['i'] / fit.i0
-    ax = fig.subplots()
-    ax.plot(x, y, c=RED, lw=1)
-    # Globular protein: maximum 1.1 at q.Rg = sqrt(3)
-    ax.axvline(np.sqrt(3), c='grey', ls='--')
-    ax.axhline(1.1, c='grey', ls='--')
-    # Height set by the useful part of the curve, not by the noise at high q
-    useful = y[x <= 6]
-    ax.set_ylim(0, np.clip(1.25 * useful.max(), 1.5, 5) if useful.size else 2)
-    ax.grid(True, alpha=0.5)
-    ax.set(title='Kratky', xlabel='q·Rg', ylabel='(q·Rg)²·I(q)/I(0)')
-
-
-def draw_vc(fig, r):
-    q, i = r['q'], r['i']
-    ax = fig.subplots()
-    ax_int = ax.twinx()
-    line1, = ax.plot(q, q * i, c=BLUE, lw=1, label='q·I(q)')
-    line2, = ax_int.plot(q, vc_integral(q, i), c=RED, label='Integral')
-    ax.axvline(r['q_limit'], c=LIGHT_BLUE, ls='--')
-    ax.set_ylim(bottom=0)
-    ax_int.set_ylim(bottom=0)
-    ax.grid(True, alpha=0.5)
-    ax.set(title='Volume of Correlation', xlabel='q (Å⁻¹)', ylabel='q·I(q)')
-    ax.tick_params(axis='y', labelcolor=BLUE)
-    ax_int.tick_params(axis='y', labelcolor=RED)
-    for a in (ax, ax_int):
-        a.ticklabel_format(style='sci', axis='y', scilimits=(0, 0))
-    ax_int.legend(handles=[line1, line2], loc='center right')
-    ax_int.text(0.96, 0.05, f"MW (q<{r['q_limit']:.2f}): {r['mw'] / 1000:,.1f} kDa",
-                transform=ax_int.transAxes, ha='right', va='bottom',
-                bbox=dict(boxstyle='round', fc=NOTE_BG, alpha=0.7))
-
-
-def draw_overview(fig, r):
-    parts = fig.subfigures(2, 2)
-    draw_form_factor(parts[0, 0], r)
-    draw_guinier(parts[0, 1], r)
-    draw_kratky(parts[1, 0], r)
-    draw_vc(parts[1, 1], r)
-
-
-# (tab name, drawing function, font size)
-TABS = [
-    ("Overview", draw_overview, 8),
-    ("Form Factor", draw_form_factor, 11),
-    ("Guinier", draw_guinier, 11),
-    ("Kratky", draw_kratky, 11),
-    ("Vc", draw_vc, 11),
-]
-
-
-###############################################
 # Main window
 ###############################################
 
@@ -229,7 +132,6 @@ class SAXSAnalysisApp(QMainWindow):
         self.current_index = None
         self.result = None            # everything needed to plot the current frame
         self.reference = None         # Guinier fit of the best frame
-        self.q_limit = 0.3            # upper limit of the Vc integral, A^-1
         self.batch = None             # index, frame, i0, rg, mw arrays of the last Ragtime run
         self.ragtime_axes = []
         self.frame_markers = []
@@ -250,28 +152,12 @@ class SAXSAnalysisApp(QMainWindow):
         layout = QHBoxLayout(central)
         layout.setContentsMargins(8, 8, 8, 8)
 
-        self.tabs = QTabWidget()
-        self.canvases = []
-        for name, _, _ in TABS:
-            canvas = self._new_canvas()
-            self.canvases.append(canvas)
-            self.tabs.addTab(canvas, name)
-        self.outdated = set()         # tabs to redraw when they are shown
-        self.tabs.currentChanged.connect(self._draw_current_tab)
-
-        self.ragtime_canvas = self._new_canvas()
+        self.tabs = PlotTabs(self._show_cursor)
+        self.ragtime_canvas = new_canvas(self._show_cursor)
 
         layout.addWidget(self.tabs, stretch=1)
         layout.addWidget(self._build_controls())
         layout.addWidget(self.ragtime_canvas, stretch=1)
-
-    def _new_canvas(self):
-        # The constrained layout is computed again each time the window is resized
-        canvas = FigureCanvasQTAgg(Figure(layout='constrained'))
-        canvas.setMinimumSize(250, 250)
-        canvas.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        canvas.mpl_connect('motion_notify_event', self._show_cursor)
-        return canvas
 
     def _build_controls(self):
         panel = QFrame()
@@ -309,7 +195,7 @@ class SAXSAnalysisApp(QMainWindow):
         row = QHBoxLayout()
         row.addWidget(QLabel("q unit in files:"))
         self.unit_combo = QComboBox()
-        self.unit_combo.addItems([UNIT_AUTO, UNIT_A, UNIT_NM])
+        self.unit_combo.addItems(UNITS)
         self.unit_combo.activated.connect(self._on_unit_changed)
         row.addWidget(self.unit_combo, stretch=1)
         box.addLayout(row)
@@ -342,21 +228,10 @@ class SAXSAnalysisApp(QMainWindow):
         self.update_button = button("Update Ragtime", self.update_reference)
         box.addWidget(self.update_button)
 
-        row = QHBoxLayout()
-        row.addWidget(QLabel("MW up to q"))
-        self.limit_combo = QComboBox()
-        self.limit_combo.addItems(MW_LIMITS)
-        self.limit_combo.setToolTip(
-            "Upper limit of the Vc integral (Å⁻¹).\n"
-            "8/Rg and log(I0/I(q)) are calculated on the best frame and used for all frames.")
-        self.limit_combo.activated.connect(self._on_limit_chosen)
-        self.limit_entry = QLineEdit()
-        self.limit_entry.setFixedWidth(54)
-        self.limit_entry.setEnabled(False)
-        self.limit_entry.editingFinished.connect(self._on_limit_changed)
-        row.addWidget(self.limit_combo, stretch=1)
-        row.addWidget(self.limit_entry)
-        box.addLayout(row)
+        self.limit = MwLimitRow()
+        self.limit.setToolTip("8/Rg and log(I0/I(q)) are calculated on the best frame and used for all frames.")
+        self.limit.changed.connect(self._on_limit_changed)
+        box.addWidget(self.limit)
 
         section("Analysis range (optional)")
         self.start_entry, self.end_entry = entries("Start", "End")
@@ -391,10 +266,7 @@ class SAXSAnalysisApp(QMainWindow):
         self.next_button.setEnabled(enabled and i is not None and i < len(self.files_data) - 1)
 
     def _show_cursor(self, event):
-        if event.inaxes:
-            self.coord_label.setText(f"x = {event.xdata:.4g}   y = {event.ydata:.4g}")
-        else:
-            self.coord_label.setText("")
+        self.coord_label.setText(cursor_text(event))
 
     # --- Loading ---
 
@@ -441,10 +313,8 @@ class SAXSAnalysisApp(QMainWindow):
         choice = self.unit_combo.currentText()
         self.files_data, n_converted = [], 0
         for name, raw in self.raw_files:
-            data = raw.copy()
-            if choice == UNIT_NM or (choice == UNIT_AUTO and is_nm(raw[:, 0])):
-                data[:, 0] /= 10.0
-                n_converted += 1
+            data, converted = convert_unit(raw, choice)
+            n_converted += converted
             self.files_data.append((name, data))
         qmax = self.files_data[0][1][-1, 0]
         origin = "from nm⁻¹" if n_converted else "not converted"
@@ -464,8 +334,8 @@ class SAXSAnalysisApp(QMainWindow):
         _, data = self.files_data[index]
         q, i, err = data.T
         fit = guinier_fit(q, i, err, imin, imax)
-        return dict(q=q, i=i, err=err, fit=fit, q_limit=self.q_limit,
-                    mw=mw_from_vc(q, i, fit.i0, fit.rg, self.q_limit))
+        return dict(q=q, i=i, err=err, fit=fit, q_limit=self.limit.value,
+                    mw=mw_from_vc(q, i, fit.i0, fit.rg, self.limit.value))
 
     def _typed_range(self):
         """Guinier range typed by the user, or None (with a message) if it is not valid."""
@@ -504,28 +374,9 @@ class SAXSAnalysisApp(QMainWindow):
 
     # --- Upper limit of the Vc integral ---
 
-    def _on_limit_chosen(self):
-        manual = self.limit_combo.currentText() == LIMIT_MANUAL
-        self.limit_entry.setEnabled(manual)
-        if manual:                    # starts from the limit used until now
-            self.limit_entry.setFocus()
-            self.limit_entry.selectAll()
-        self._on_limit_changed()
-
     def _update_limit(self):
-        """Sets self.q_limit from the menu, on the best frame."""
         q, i, _ = self.files_data[self.best_index][1].T
-        choice = self.limit_combo.currentText()
-        if choice != LIMIT_MANUAL:
-            self.q_limit = mw_q_limit(choice, q, i, self.reference.i0, self.reference.rg)
-        else:
-            try:
-                value = float(self.limit_entry.text().replace(',', '.'))
-            except ValueError:
-                value = self.q_limit
-            # Not absurdly low, and not beyond the data
-            self.q_limit = float(np.clip(value, 0.05, q[-1]))
-        self.limit_entry.setText(f"{self.q_limit:.3f}")
+        self.limit.update_value(q, i, self.reference)
 
     def _on_limit_changed(self):
         """Recalculates every MW. The Guinier fits, the frame shown and the selection do not change."""
@@ -534,13 +385,13 @@ class SAXSAnalysisApp(QMainWindow):
         self._update_limit()
         if self.result:
             r = self.result
-            mw = mw_from_vc(r['q'], r['i'], r['fit'].i0, r['fit'].rg, self.q_limit)
-            self._set_result(dict(r, q_limit=self.q_limit, mw=mw))
+            mw = mw_from_vc(r['q'], r['i'], r['fit'].i0, r['fit'].rg, self.limit.value)
+            self._set_result(dict(r, q_limit=self.limit.value, mw=mw))
         if self.batch:
             b = self.batch
             for k in np.flatnonzero(b['rg'] > 0):
                 q, i, _ = self.files_data[b['index'][k]][1].T
-                b['mw'][k] = mw_from_vc(q, i, b['i0'][k], b['rg'][k], self.q_limit)
+                b['mw'][k] = mw_from_vc(q, i, b['i0'][k], b['rg'][k], self.limit.value)
             self._show_ragtime()
 
     def update_reference(self):
@@ -584,8 +435,7 @@ class SAXSAnalysisApp(QMainWindow):
         self.result = result
         self._show_labels(message)
         self._enable_buttons(True)
-        self.outdated = set(range(len(TABS)))
-        self._draw_current_tab()
+        self.tabs.show_result(result)
         self._draw_frame_marker()
         if result:
             self.save_timer.start()
@@ -610,29 +460,10 @@ class SAXSAnalysisApp(QMainWindow):
         else:
             self.result_label.setText(message or "Rg:\nI(0):\nq·Rg:\nMW:")
 
-    def _draw_tab(self, k):
-        _, draw, font_size = TABS[k]
-        canvas = self.canvases[k]
-        with matplotlib.rc_context({'font.size': font_size}):
-            canvas.figure.clear()
-            if self.result:
-                draw(canvas.figure, self.result)
-            canvas.draw()
-        self.outdated.discard(k)
-
-    def _draw_current_tab(self, *_):
-        k = self.tabs.currentIndex()
-        if k in self.outdated:
-            self._draw_tab(k)
-
     def _save_overview(self):
         self.save_timer.stop()
-        if not (self.result and self.output_path):
-            return
-        if 0 in self.outdated:
-            self._draw_tab(0)
-        self.canvases[0].figure.savefig(
-            os.path.join(self.output_path, "Guinier_Analysis.png"), dpi=200)
+        if self.result and self.output_path:
+            self.tabs.save_overview(os.path.join(self.output_path, "Guinier_Analysis.png"))
 
     # --- Analysis of the series ---
 
@@ -687,7 +518,7 @@ class SAXSAnalysisApp(QMainWindow):
             axes = fig.subplots(2, 1, sharex=True)
             rg_ref = self.reference.rg
             q, i, _ = self.files_data[self.best_index][1].T
-            mw_ref = mw_from_vc(q, i, self.reference.i0, rg_ref, self.q_limit)
+            mw_ref = mw_from_vc(q, i, self.reference.i0, rg_ref, self.limit.value)
             for ax, name, unit, values, reference in (
                     (axes[0], 'Rg', 'Å', b['rg'], rg_ref),
                     (axes[1], 'MW', 'kDa', b['mw'] / 1000, mw_ref / 1000)):
@@ -729,7 +560,7 @@ class SAXSAnalysisApp(QMainWindow):
         fig.savefig(os.path.join(self.output_path, "Ragtime_Analysis.svg"))
         np.savetxt(os.path.join(self.output_path, "Ragtime_Results.txt"),
                    np.c_[b['frame'], b['i0'], b['rg'], b['mw']],
-                   header=f"Frame\tI(0)\tRg\tMW(Da;q<{self.q_limit:.3f})", fmt="%.4e")
+                   header=f"Frame\tI(0)\tRg\tMW(Da;q<{self.limit.value:.3f})", fmt="%.4e")
 
     # --- Selection of the frames to merge ---
 
@@ -847,15 +678,13 @@ class SAXSAnalysisApp(QMainWindow):
         for entry in (self.qmin_entry, self.qmax_entry, self.start_entry, self.end_entry,
                       self.first_entry, self.last_entry, self.frame_entry):
             entry.clear()
-        if self.limit_combo.currentText() != LIMIT_MANUAL:
-            self.limit_entry.clear()
+        self.limit.clear()
         self.folder_label.setText("No folder selected")
         self.unit_label.setText("")
         self._describe_selection()
         self._show_labels()
         self._enable_buttons(False)
-        self.outdated = set(range(len(TABS)))
-        self._draw_current_tab()
+        self.tabs.show_result(None)
         self.ragtime_canvas.figure.clear()
         self.ragtime_canvas.draw_idle()
 

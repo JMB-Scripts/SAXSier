@@ -152,13 +152,17 @@ def is_nm(q):
     return np.max(q) > 2.0
 
 
-def to_angstrom(data):
-    """Returns (data with q in A^-1, True if it had to be converted from nm^-1)."""
-    if not is_nm(data[:, 0]):
-        return data, False
+UNIT_AUTO, UNIT_A, UNIT_NM = "Auto", "Å⁻¹", "nm⁻¹"
+UNITS = [UNIT_AUTO, UNIT_A, UNIT_NM]
+
+
+def convert_unit(data, unit):
+    """Returns (copy of data with q in A^-1, True if q was converted). unit: one of UNITS."""
     data = data.copy()
-    data[:, 0] /= 10.0
-    return data, True
+    convert = unit == UNIT_NM or (unit == UNIT_AUTO and is_nm(data[:, 0]))
+    if convert:
+        data[:, 0] /= 10.0
+    return data, convert
 
 
 def parse_frame_number(filename):
