@@ -1,0 +1,4 @@
+# On ignore tout, sauf les scripts Python a la racine
+/*
+!/.gitignore
+!/*.py
