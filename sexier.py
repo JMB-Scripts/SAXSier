@@ -1,12 +1,19 @@
 """
-Sexier v8.0: complete analysis of one SAXS profile (part of the SAXSier suite).
+Sexier v8.1: complete analysis of one SAXS profile (part of the SAXSier suite).
 
 WORKFLOW
 1. "Browse File": the Guinier region is found automatically and everything is plotted.
 2. Change qmin/qmax if needed, then "Re-Process Data".
 3. Choose the upper limit of the Vc integral in "MW up to q". With the MW of the sequence,
    the oligomeric state is estimated.
-4. "Run BIFT" calculates P(r). Without Dmax, the search is centred on 3 x Rg.
+4. P(r): choose the method, then "Run". The q range used by default is written in grey in the
+   boxes: it starts at the Guinier qmin (type 0 to use all points).
+   - BIFT finds Dmax by itself if the box is empty; a typed Dmax is imposed. The evidence curve
+     shows how well the data define Dmax: all the values of the coloured zone are plausible.
+     Click on this curve to impose a Dmax.
+   - GNOM (needs ATSAS) also uses the Dmax you type. If the box is empty, DATGNOM finds a
+     value and writes it in the box. The data stop at 8/Rg, as DATGNOM does.
+   The results of both methods are kept: use the menu to go from one to the other.
 
 CONVENTIONS
 - q is in A^-1. A file in nm^-1 is converted: see "q unit in file".
@@ -15,12 +22,15 @@ CONVENTIONS
 METHODS
 - Guinier: ln I(q) = ln I(0) - (Rg^2 / 3) q^2 ; residuals are divided by sigma(I) / I
 - MW (proteins): Vc = I(0) / integral(q.I(q) dq) ; MW = Vc^2 / Rg / 0.1231
-- Porod: Vp = 2 pi^2 I(0) / integral(q^2.I(q) dq) up to 8/Rg ; MW = Vp / 1.2
-- P(r): Bayesian indirect Fourier transform, see bift.py
+- Porod: Vp = 2 pi^2 I(0) / integral(q^2.I(q) dq) up to 8/Rg, corrected as in SAXSMoW ; MW = V / 1.2
+- P(r), BIFT: Bayesian indirect Fourier transform, see bift.py. The error on Dmax
+  comes from the evidence curve (an imposed Dmax has none)
+- P(r), GNOM: programs of ATSAS, see saxs_atsas.py. Total estimate: 1 is the best score
 
 OUTPUT, saved automatically in <file>_Sexier_out/
 - _Guinier_Graphs.png/.svg, _01_Rg, _02_Norm-Kratky, _03_VC, _04_VC_integral, _05_Summary
-- after BIFT: _BIFT_Graphs.png/.svg, _pr, _06_BIFT_fit
+- after BIFT: _BIFT_Graphs.png/.svg, _pr, _06_BIFT_fit, _07_BIFT_Dmax (evidence curve)
+- after GNOM: _GNOM_Graphs.png/.svg, _GNOM_pr, _06_GNOM_fit, _GNOM.out (input file of DAMMIF)
 """
 import os
 import threading
@@ -30,7 +40,8 @@ from saxs_common import (
     guinier_fit, find_guinier_region, mw_from_vc, porod, vc_integral,
 )
 from saxs_plots import PlotTabs, MwLimitRow, new_canvas, cursor_text, log_limits
-from bift import doBift
+from saxs_atsas import AtsasError, find_atsas, run_gnom
+from bift import doBift, dmax_profile
 
 import numpy as np
 import matplotlib
@@ -42,17 +53,40 @@ from PySide6.QtWidgets import (
 )
 
 
-class BiftThread(QThread):
-    """Runs BIFT in the background."""
+class PrThread(QThread):
+    """Calculates P(r) in the background."""
     finished_ok = Signal(dict)
     failed = Signal(str)
     progress = Signal(str)
 
-    def __init__(self, q, i, err, dmax):
+    def __init__(self, q, i, err):
         super().__init__()
         self.data = (q, i, err)
-        self.dmax = dmax
         self.abort = threading.Event()
+
+    def run(self):
+        try:
+            result = self.calculate()
+        except Exception as e:
+            if not self.abort.is_set():
+                self.failed.emit(str(e))
+            return
+        if not self.abort.is_set():
+            self.finished_ok.emit(result)
+
+
+class BiftThread(PrThread):
+    """
+    dmax: imposed value, or None to find the best one in dmax_range.
+    profile: evidence curve already calculated with the same data, or None.
+    """
+    NPTS = 51
+
+    def __init__(self, q, i, err, dmax_range, dmax=None, profile=None):
+        super().__init__(q, i, err)
+        self.dmax_range = dmax_range
+        self.dmax = dmax
+        self.profile = profile
 
     def put(self, message):
         """Receives the progress messages of doBift."""
@@ -62,31 +96,47 @@ class BiftThread(QThread):
         else:
             self.progress.emit(update['status'])
 
-    def run(self):
-        try:
-            result = doBift(
-                *self.data, filename="temp", npts=51,
-                alpha_min=0.001, alpha_max=100, alpha_n=20,
-                dmax_min=0.5 * self.dmax, dmax_max=1.5 * self.dmax, dmax_n=20,
-                mc_runs=100, queue=self, abort_check=self.abort)
-        except Exception as e:
-            if not self.abort.is_set():
-                self.failed.emit(f"BIFT stopped: {e}")
-            return
-        if self.abort.is_set():
-            return
-        if result:
-            self.finished_ok.emit(result)
-        else:
-            self.failed.emit("BIFT did not converge. Try another Dmax or q range.")
+    def calculate(self):
+        # The evidence curve is needed even if Dmax is imposed, to compare it with the best one
+        if self.dmax is None or self.profile is None:
+            result = self.bift()
+            self.progress.emit("BIFT: evidence curve")
+            self.profile = dmax_profile(result, self.NPTS, self.abort)
+            result['details']['dmaxer'] = self.profile['sd']
+        if self.dmax is not None:
+            result = self.bift(self.dmax)
+            result['details']['dmaxer'] = 0.0
+        result['profile'] = self.profile
+        result['imposed'] = self.dmax is not None
+        return result
+
+    def bift(self, fixed_dmax=None):
+        result = doBift(
+            *self.data, filename="temp", npts=self.NPTS, fixed_dmax=fixed_dmax,
+            # Same alpha range as RAW: below it, the calculation does not converge
+            alpha_min=150, alpha_max=1e10, alpha_n=16,
+            dmax_min=self.dmax_range[0], dmax_max=self.dmax_range[1], dmax_n=20,
+            mc_runs=100, queue=self, abort_check=self.abort)
+        if not result:
+            raise RuntimeError("BIFT did not converge. Try another q range.")
+        return result
+
+
+class GnomThread(PrThread):
+    def __init__(self, q, i, err, dmax, rg, name):
+        super().__init__(q, i, err)
+        self.options = dict(dmax=dmax, rg=rg, name=name)
+
+    def calculate(self):
+        return run_gnom(*self.data, **self.options, abort=self.abort)
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("JMB-Scripts: Sexier v8.0, SAXS profile analysis")
+        self.setWindowTitle("JMB-Scripts: Sexier v8.1, SAXS profile analysis")
 
-        self.bift_worker = None
+        self.pr_worker = None
         self._clear_data()
         self._build_ui()
 
@@ -107,7 +157,9 @@ class MainWindow(QMainWindow):
         self.prefix = None            # name of the file, without extension
         self.auto_score = None        # score of the automatic Guinier region
         self.result = None            # see saxs_plots
-        self.bift = None              # result of doBift
+        self.pr_results = {}          # method -> result of doBift or run_gnom
+        self.dmax_texts = {}          # method -> content of the Dmax box
+        self.evidence_ax = None
 
     # --- Interface ---
 
@@ -117,10 +169,11 @@ class MainWindow(QMainWindow):
         layout = QHBoxLayout(central)
         layout.setContentsMargins(8, 8, 8, 8)
         self.tabs = PlotTabs(self._show_cursor)
-        self.bift_canvas = new_canvas(self._show_cursor)
+        self.pr_canvas = new_canvas(self._show_cursor)
+        self.pr_canvas.mpl_connect('button_press_event', self._on_pr_click)
         layout.addWidget(self.tabs, stretch=3)
         layout.addWidget(self._build_controls())
-        layout.addWidget(self.bift_canvas, stretch=2)
+        layout.addWidget(self.pr_canvas, stretch=2)
 
     def _build_controls(self):
         panel = QFrame()
@@ -186,13 +239,27 @@ class MainWindow(QMainWindow):
         self.sequence_entry.editingFinished.connect(self._update_mw)
         self.mw_label = label()
 
-        section("P(r) analysis (BIFT)")
-        self.dmax_entry, = entries(self._run_bift, "Dmax (Å)")
-        self.dmax_entry.setPlaceholderText("3 x Rg")
-        self.bift_qmin_entry, self.bift_qmax_entry = entries(self._run_bift, "q from", "to")
-        self.bift_button = button("Run BIFT", self._run_bift)
-        box.addWidget(self.bift_button)
-        self.bift_label = label()
+        section("P(r) analysis")
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Method:"))
+        self.method_combo = QComboBox()
+        self.method_combo.addItems(["BIFT", "GNOM"])
+        self.method_combo.currentIndexChanged.connect(self._on_method_changed)
+        row.addWidget(self.method_combo, stretch=1)
+        box.addLayout(row)
+        try:
+            find_atsas()
+        except AtsasError as e:
+            self.method_combo.model().item(1).setEnabled(False)
+            reason = set_role(label(), "hint")
+            reason.setWordWrap(True)
+            reason.setText(f"GNOM is not available: {e}")
+        self.dmax_entry, = entries(self._run_pr, "Dmax (Å)")
+        self.dmax_entry.setPlaceholderText("automatic")
+        self.pr_qmin_entry, self.pr_qmax_entry = entries(self._run_pr, "q from", "to")
+        self.pr_button = button("Run BIFT", self._run_pr)
+        box.addWidget(self.pr_button)
+        self.pr_label = label()
 
         box.addStretch()
         self.log_q_checkbox = QCheckBox("Form Factor: log(I) vs log(q)")
@@ -234,8 +301,11 @@ class MainWindow(QMainWindow):
 
     def _on_unit_changed(self):
         if self.raw is not None:
-            self._cancel_bift()
-            self._set_bift(None)
+            self._cancel_pr()
+            self.pr_results = {}
+            self.dmax_texts = {}
+            self.dmax_entry.clear()
+            self._show_pr()
             self._convert_and_analyse()
 
     def _convert_and_analyse(self):
@@ -291,14 +361,15 @@ class MainWindow(QMainWindow):
         if result:
             q, i, fit = result['q'], result['i'], result['fit']
             limit = self.limit.update_value(q, i, fit)
-            volume, mw_porod = porod(q, i, fit.i0, fit.rg)
+            apparent, corrected, mw_porod = porod(q, i, fit.i0, fit.rg)
             mw = mw_from_vc(q, i, fit.i0, fit.rg, limit)
-            result = dict(result, q_limit=limit, mw=mw, porod_volume=volume, mw_porod=mw_porod,
+            result = dict(result, q_limit=limit, mw=mw, porod_volumes=(apparent, corrected), mw_porod=mw_porod,
                           log_q=self.log_q_checkbox.isChecked(),
                           mw_text=f"MW (q<{limit:.2f}): {mw / 1000:,.1f} kDa\n"
                                   f"MW (Porod): {mw_porod / 1000:,.1f} kDa")
         self.result = result
         self.tabs.show_result(result)
+        self._show_default_q()
         self._show_labels()
         if result:
             self.save_timer.start()
@@ -319,18 +390,35 @@ class MainWindow(QMainWindow):
             state, color = self._oligomer_state()
             self.mw_label.setText(f"MW (Vc): {r['mw'] / 1000:.1f} kDa<br>"
                                   f"Oligomer state: <font color='{color}'>{state}</font>")
-        if not self.bift:
-            self.bift_label.setText("Rg:\nDmax:\nχ²:")
+        pr = self.pr_results.get(self._method())
+        if not pr:
+            self.pr_label.setText("Rg:\nDmax:\nχ²:")
         else:
-            d = self.bift['details']
+            d = pr['details']
             agrees = r and abs(d['rg'] - r['fit'].rg) < 0.05 * r['fit'].rg
             color = 'green' if agrees else '#1f2933'
             # The Monte Carlo error is zero when a single draw dominates: it is then meaningless
             rg_err = f" ± {d['rger']:.2f}" if d['rger'] >= 0.005 else ""
             dmax_err = f" ± {d['dmaxer']:.1f}" if d['dmaxer'] >= 0.05 else ""
-            self.bift_label.setText(
+            self.pr_label.setText(
                 f"Rg: <font color='{color}'>{d['rg']:.2f}{rg_err} Å</font><br>"
-                f"Dmax: {d['dmax']:.1f}{dmax_err} Å<br>χ²: {d['chisq']:.2f}")
+                f"Dmax: {d['dmax']:.1f}{dmax_err} Å{' (imposed)' if pr.get('imposed') else ''}<br>"
+                + self._plausible_text(pr) +
+                f"χ²: {d['chisq']:.2f}"
+                + (f"<br>Score: {d['score']:.2f} ({d['quality']})" if 'score' in d else "")
+                + f"<br>q used: {d['qmin']:.4f} – {d['qmax']:.3f} Å⁻¹"
+                + ("<br><font color='#6b7280'>Click on the evidence curve to impose Dmax</font>"
+                   if 'profile' in pr else ""))
+
+    @staticmethod
+    def _plausible_text(pr):
+        """Plausible Dmax values from the evidence curve (BIFT only)."""
+        if 'profile' not in pr:
+            return ""
+        p = pr['profile']
+        inside = p['low'] <= pr['details']['dmax'] <= p['high']
+        color = '#1f2933' if inside else 'darkorange'
+        return f"<font color='{color}'>Plausible Dmax: {p['low']:.0f} – {p['high']:.0f} Å</font><br>"
 
     def _oligomer_state(self):
         """(text, colour) from the Vc MW and the MW of the sequence."""
@@ -349,96 +437,171 @@ class MainWindow(QMainWindow):
             return f"unclear (ratio {ratio:.2f})", 'red'
         return ("Monomer" if n == 1 else f"Oligomer n≈{n}") + f" (ratio {ratio:.2f})", 'green'
 
-    # --- BIFT ---
+    # --- P(r) ---
 
-    def _run_bift(self):
-        if self.data is None or (self.bift_worker and self.bift_worker.isRunning()):
+    def _method(self):
+        return self.method_combo.currentText()
+
+    def _default_q(self):
+        """q range used when the boxes are empty. GNOM stops at 8/Rg, as DATGNOM does."""
+        q = self.data[:, 0]
+        fit = self.result['fit'] if self.result else None
+        qmin = q[fit.imin] if fit else q[0]
+        qmax = min(8 / fit.rg, q[-1]) if fit and self._method() == "GNOM" else q[-1]
+        return qmin, qmax
+
+    def _show_default_q(self):
+        qmin, qmax = self._default_q() if self.data is not None else (None, None)
+        self.pr_qmin_entry.setPlaceholderText(f"{qmin:.4f}" if qmin is not None else "")
+        self.pr_qmax_entry.setPlaceholderText(f"{qmax:.4f}" if qmax is not None else "")
+
+    def _on_pr_click(self, event):
+        """A click on the evidence curve imposes this Dmax."""
+        if self.evidence_ax and event.inaxes is self.evidence_ax and event.button == 1:
+            if not (self.pr_worker and self.pr_worker.isRunning()):
+                self.dmax_entry.setText(f"{event.xdata:.0f}")
+                self._run_pr()
+
+    def _on_method_changed(self):
+        # Each method keeps its own Dmax
+        gnom = self._method() == "GNOM"
+        self.dmax_texts["BIFT" if gnom else "GNOM"] = self.dmax_entry.text()
+        self.dmax_entry.setText(self.dmax_texts.get(self._method(), ""))
+        self.dmax_entry.setPlaceholderText("automatic (DATGNOM)" if gnom else "automatic")
+        self._show_default_q()
+        self._pr_button_ready()
+        self._show_pr()
+
+    def _run_pr(self):
+        if self.data is None or (self.pr_worker and self.pr_worker.isRunning()):
             return
+        method, gnom = self._method(), self._method() == "GNOM"
 
         def number(entry):
             text = entry.text().replace(',', '.').strip()
             return float(text) if text else None
 
         try:
-            dmax, qmin, qmax = map(number, (self.dmax_entry, self.bift_qmin_entry, self.bift_qmax_entry))
+            dmax, qmin, qmax = map(number, (self.dmax_entry, self.pr_qmin_entry, self.pr_qmax_entry))
         except ValueError:
-            QMessageBox.warning(self, "BIFT", "Dmax and the q range must be numbers.")
+            QMessageBox.warning(self, method, "Dmax and the q range must be numbers.")
             return
-        if dmax is None:
-            dmax = 3 * self.result['fit'].rg if self.result else 150.0
+        fit = self.result['fit'] if self.result else None
+        if dmax is not None and not dmax > 0:
+            QMessageBox.warning(self, method, "Dmax must be positive.")
+            return
+        if gnom and dmax is None and not fit:
+            QMessageBox.warning(self, method, "Type Dmax: without a Guinier fit, it cannot be found automatically.")
+            return
         q, i, err = self.data.T
+        default_qmin, default_qmax = self._default_q()
+        qmin = default_qmin if qmin is None else qmin
+        qmax = default_qmax if qmax is None else qmax
         # Points without a positive error have no weight in the fit
-        mask = (err > 0) & (q >= (qmin or 0)) & (q <= (qmax or np.inf))
-        if dmax <= 0 or np.count_nonzero(mask) < 20:
-            QMessageBox.warning(self, "BIFT", "Dmax must be positive, and at least 20 points "
-                                              "with a positive error are needed in the q range.")
+        mask = (err > 0) & (q >= qmin) & (q <= qmax)
+        if np.count_nonzero(mask) < 20:
+            QMessageBox.warning(self, method, "At least 20 points with a positive error are needed in the q range.")
             return
 
-        self.bift_button.setEnabled(False)
-        self.bift_button.setText("BIFT: 0 %")
-        self.bift_worker = BiftThread(q[mask], i[mask], err[mask], dmax)
-        self.bift_worker.progress.connect(self._on_bift_progress)
-        self.bift_worker.finished_ok.connect(self._on_bift_finished)
-        self.bift_worker.failed.connect(self._on_bift_failed)
-        self.bift_worker.start()
+        data = q[mask], i[mask], err[mask]
+        if gnom:
+            self.pr_worker = GnomThread(*data, dmax, fit.rg if fit else None, self.prefix)
+        else:
+            previous = self.pr_results.get("BIFT")
+            same_data = previous and np.array_equal(previous['q'], data[0])
+            self.pr_worker = BiftThread(*data, (2 * fit.rg, 6 * fit.rg) if fit else (30.0, 400.0),
+                                        dmax, previous['profile'] if same_data else None)
+        self.pr_button.setEnabled(False)
+        self.method_combo.setEnabled(False)
+        self.pr_button.setText("GNOM is running..." if gnom else "BIFT: 0 %")
+        self.pr_worker.progress.connect(self._on_pr_progress)
+        self.pr_worker.finished_ok.connect(self._on_pr_finished)
+        self.pr_worker.failed.connect(self._on_pr_failed)
+        self.pr_worker.start()
 
     def _is_current(self):
         """False for a late signal of a cancelled calculation."""
-        return self.sender() is self.bift_worker and not self.bift_worker.abort.is_set()
+        return self.sender() is self.pr_worker and not self.pr_worker.abort.is_set()
 
-    def _on_bift_progress(self, text):
+    def _on_pr_progress(self, text):
         if self._is_current():
-            self.bift_button.setText(text)
+            self.pr_button.setText(text)
 
-    def _on_bift_finished(self, bift):
+    def _on_pr_finished(self, result):
         if self._is_current():
-            self._bift_button_ready()
-            self._set_bift(bift)
-            self._save_bift()
+            self._pr_button_ready()
+            self.pr_results[self._method()] = result
+            if self._method() == "GNOM" and not self.dmax_entry.text().strip():
+                self.dmax_entry.setText(f"{result['details']['dmax']:.1f}")
+            self._show_pr()
+            self._save_pr()
 
-    def _on_bift_failed(self, message):
+    def _on_pr_failed(self, message):
         if self._is_current():
-            self._bift_button_ready()
-            QMessageBox.critical(self, "BIFT", message)
+            self._pr_button_ready()
+            QMessageBox.critical(self, self._method(), message)
 
-    def _bift_button_ready(self):
-        self.bift_button.setText("Run BIFT")
-        self.bift_button.setEnabled(self.data is not None)
+    def _pr_button_ready(self):
+        self.method_combo.setEnabled(True)
+        self.pr_button.setText(f"Run {self._method()}")
+        self.pr_button.setEnabled(self.data is not None)
 
-    def _cancel_bift(self):
+    def _cancel_pr(self):
         """Stops a running calculation: its result would belong to the previous data."""
-        if self.bift_worker and self.bift_worker.isRunning():
-            self.bift_worker.abort.set()
-            self.bift_worker.wait()
-        self._bift_button_ready()
+        if self.pr_worker and self.pr_worker.isRunning():
+            self.pr_worker.abort.set()
+            self.pr_worker.wait()
+        self._pr_button_ready()
 
-    def _set_bift(self, bift):
-        self.bift = bift
+    def _show_pr(self):
+        """Shows the result of the selected method, if it was calculated."""
         self._show_labels()
-        fig = self.bift_canvas.figure
+        fig = self.pr_canvas.figure
         fig.clear()
-        if bift:
+        self.evidence_ax = None
+        if self._method() in self.pr_results:
             with matplotlib.rc_context({'font.size': 9}):
-                self._draw_bift(fig)
-        self.bift_canvas.draw_idle()
+                self._draw_pr(fig)
+        self.pr_canvas.draw_idle()
 
-    def _draw_bift(self, fig):
-        b, d = self.bift, self.bift['details']
-        ax_pr, ax_fit = fig.subplots(2, 1)
+    def _draw_pr(self, fig):
+        method = self._method()
+        b = self.pr_results[method]
+        d = b['details']
+        if 'profile' in b:
+            ax_pr, self.evidence_ax, ax_fit = fig.subplots(3, 1, height_ratios=(3, 1.5, 3))
+            self._draw_evidence(self.evidence_ax, b['profile'], d['dmax'])
+        else:
+            ax_pr, ax_fit = fig.subplots(2, 1)
         ax_pr.axhline(0, color='grey', ls='--')
+        step = max(1, len(b['r']) // 50)    # GNOM gives many points: not all are marked
         ax_pr.errorbar(b['r'], b['pr'], yerr=b['pr_err'], fmt='-o', color=BLUE, ms=3,
-                       label=f"Dmax = {d['dmax']:.1f} Å, Rg = {d['rg']:.2f} Å")
-        ax_pr.set(title='Pair-Distance Distribution', xlabel='r (Å)', ylabel='P(r)')
+                       errorevery=step, markevery=step)
+        ax_pr.set(title=f"P(r) by {method}: Dmax = {d['dmax']:.1f} Å, Rg = {d['rg']:.2f} Å", xlabel='r (Å)', ylabel='P(r)')
         ax_pr.grid(True, alpha=0.5)
-        ax_pr.legend()
 
         ax_fit.errorbar(b['q'], b['i'], yerr=b['err'], fmt='.', ms=3, color=BLUE, alpha=0.5, label='exp.')
-        ax_fit.plot(b['q'], b['fit'], color=DARK_RED, zorder=3, label=f"BIFT fit (χ² = {d['chisq']:.2f})")
+        ax_fit.plot(b['q'], b['fit'], color=DARK_RED, zorder=3, label=f"{method} fit (χ² = {d['chisq']:.2f})")
         ax_fit.set_yscale('log')
         ax_fit.set_ylim(*log_limits(b['i']))
-        ax_fit.set(title='BIFT fit to the data', xlabel='q (Å⁻¹)', ylabel='I(q)')
+        ax_fit.set(title=f'{method} fit to the data', xlabel='q (Å⁻¹)', ylabel='I(q)')
         ax_fit.grid(True, alpha=0.5)
         ax_fit.legend()
+
+    @staticmethod
+    def _draw_evidence(ax, profile, dmax):
+        """How well the data define Dmax: a narrow peak is good, a plateau is not."""
+        ax.axvspan(profile['low'], profile['high'], color=BLUE, alpha=0.15,
+                   label=f"plausible: {profile['low']:.0f} – {profile['high']:.0f} Å")
+        ax.plot(profile['dmax'], profile['evidence'], '-o', color=BLUE, ms=3)
+        ax.axvline(dmax, color=DARK_RED, label=f"used: {dmax:.1f} Å")
+        ax.set_ylim(-8, 0.8)
+        shown = profile['dmax'][profile['evidence'] > -8]
+        margin = 0.1 * (shown[-1] - shown[0]) + 1
+        ax.set_xlim(min(shown[0] - margin, dmax - margin), max(shown[-1] + margin, dmax + margin))
+        ax.set(title='Is Dmax well defined?', xlabel='Dmax (Å)', ylabel='Evidence')
+        ax.grid(True, alpha=0.5)
+        ax.legend(loc='lower right', fontsize=8)
 
     # --- Saving ---
 
@@ -467,7 +630,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Save Error", str(e))
 
     def _save_summary(self):
-        """The summary is always written completely: Guinier, MW, and BIFT if available."""
+        """The summary is always written completely: Guinier, MW, and P(r) if available."""
         r = self.result
         with open(self._path("_05_Summary.txt"), 'w', encoding='utf-8') as f:
             if r:
@@ -477,24 +640,40 @@ class MainWindow(QMainWindow):
                 if self.auto_score is not None:
                     f.write(f"Auto_fit_Score\t{self.auto_score:.2f}\n")
                 f.write(f"MW_Vc(q<{r['q_limit']:.3f}, {self.limit.combo.currentText()})\t{r['mw']:.4e}\n")
-                f.write(f"Vp_Porod\t{r['porod_volume']:.4e}\nMW_Porod\t{r['mw_porod']:.4e}\n")
+                f.write("Vp_Porod\t{:.4e}\nVp_corrected\t{:.4e}\n".format(*r['porod_volumes']))
+                f.write(f"MW_Porod\t{r['mw_porod']:.4e}\n")
                 f.write(f"Oligomeric State\t{self._oligomer_state()[0]}\n")
-            if self.bift:
-                d = self.bift['details']
-                f.write("\n# BIFT Results\n")
-                f.write(f"Rg_BIFT\t{d['rg']:.4e}\t{d['rger']:.4e}\n")
-                f.write(f"Dmax_BIFT\t{d['dmax']:.4e}\t{d['dmaxer']:.4e}\n")
-                f.write(f"Chi2_BIFT\t{d['chisq']:.4f}\nq_range_BIFT\t{d['qmin']:.4f}\t{d['qmax']:.4f}\n")
+            for method, result in self.pr_results.items():
+                d = result['details']
+                f.write(f"\n# {method} Results\n")
+                f.write(f"Rg_{method}\t{d['rg']:.4e}\t{d['rger']:.4e}\n")
+                f.write(f"Dmax_{method}\t{d['dmax']:.4e}\t{d['dmaxer']:.4e}\n")
+                f.write(f"Chi2_{method}\t{d['chisq']:.4f}\n")
+                f.write(f"q_range_{method}\t{d['qmin']:.4f}\t{d['qmax']:.4f}\n")
+                if 'profile' in result:
+                    p = result['profile']
+                    f.write(f"Dmax_mode_{method}\t{'imposed' if result['imposed'] else 'automatic'}\n")
+                    f.write(f"Dmax_plausible_{method}\t{p['low']:.1f}\t{p['high']:.1f}\n")
+                if 'score' in d:
+                    f.write(f"Total_Estimate_{method}\t{d['score']:.4f}\t{d['quality']}\n")
 
-    def _save_bift(self):
-        b = self.bift
+    def _save_pr(self):
+        method = self._method()
+        b = self.pr_results[method]
         try:
             for extension in ("png", "svg"):
-                self.bift_canvas.figure.savefig(self._path(f"_BIFT_Graphs.{extension}"), dpi=200)
-            np.savetxt(self._path("_pr.txt"), np.c_[b['r'], b['pr'], b['pr_err']],
+                self.pr_canvas.figure.savefig(self._path(f"_{method}_Graphs.{extension}"), dpi=200)
+            pr_path = self._path("_pr.txt" if method == "BIFT" else f"_{method}_pr.txt")
+            np.savetxt(pr_path, np.c_[b['r'], b['pr'], b['pr_err']],
                        header="r\tP(r)\terror", fmt="%.6e")
-            np.savetxt(self._path("_06_BIFT_fit.txt"), np.c_[b['q'], b['i'], b['err'], b['fit']],
+            np.savetxt(self._path(f"_06_{method}_fit.txt"), np.c_[b['q'], b['i'], b['err'], b['fit']],
                        header="q\tI_exp\tErr_exp\tI_fit", fmt="%.6e")
+            if 'profile' in b:
+                np.savetxt(self._path("_07_BIFT_Dmax.txt"), np.c_[b['profile']['dmax'], b['profile']['evidence']],
+                           header="Dmax\tevidence (0 = best)", fmt="%.4f")
+            if 'out' in b:
+                with open(self._path(f"_{method}.out"), 'w', encoding='utf-8') as f:
+                    f.write(b['out'])
             self._save_summary()
         except OSError as e:
             QMessageBox.critical(self, "Save Error", str(e))
@@ -502,28 +681,28 @@ class MainWindow(QMainWindow):
     # --- Reset and close ---
 
     def _enable_buttons(self, enabled):
-        for b in (self.process_button, self.auto_button, self.bift_button):
+        for b in (self.process_button, self.auto_button, self.pr_button):
             b.setEnabled(enabled)
 
     def _reset(self):
         if self.save_timer.isActive():
             self._save_guinier()
-        self._cancel_bift()
+        self._cancel_pr()
         self._clear_data()
         for entry in (self.qmin_entry, self.qmax_entry, self.sequence_entry,
-                      self.dmax_entry, self.bift_qmin_entry, self.bift_qmax_entry):
+                      self.dmax_entry, self.pr_qmin_entry, self.pr_qmax_entry):
             entry.clear()
         self.limit.clear()
         self.file_label.setText("No file selected")
         self.unit_label.setText("")
         self._enable_buttons(False)
         self._show_result(None)
-        self._set_bift(None)
+        self._show_pr()
 
     def closeEvent(self, event):
         if self.save_timer.isActive():
             self._save_guinier()
-        self._cancel_bift()
+        self._cancel_pr()
         super().closeEvent(event)
 
 

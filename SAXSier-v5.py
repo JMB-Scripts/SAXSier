@@ -57,7 +57,7 @@ TOOLS = [
      "Guinier and MW analysis on a series of SEC-SAXS profiles: I(0) vs Rg and I(0) vs MW.",
      SAXSAnalysisApp),
     ("Sexier",
-     "Detailed analysis of a single profile: Guinier, Kratky, MW, P(r) by BIFT.",
+     "Detailed analysis of a single profile: Guinier, Kratky, MW, P(r) by BIFT or GNOM.",
      SexierMainWindow),
     ("SAXSting",
      "Superimposes several SAXS curves and compares Rg, I(0), MW and Kratky.",

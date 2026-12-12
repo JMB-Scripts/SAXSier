@@ -310,17 +310,30 @@ def vc_integral(q, i):
     return cumulative_trapezoid(i * q, q, initial=0)
 
 
-# Porod volume (A^3) per Dalton. 1.2 is the historical value of the suite.
-POROD_A3_PER_DA = 1.2
+# Volume of a dry protein (A^3) per Dalton, i.e. a density of 0.83 kDa/nm^3
+PROTEIN_A3_PER_DA = 1.2
 
 
 def porod(q, i, i0, rg):
-    """Returns (Porod volume in A^3, MW in Da), integrated up to q = 8/Rg. (0, 0) if impossible."""
-    m = q <= 8 / rg
-    if np.count_nonzero(m) < 2:
-        return 0.0, 0.0
+    """
+    Returns (apparent Porod volume, corrected volume, MW in Da), volumes in A^3.
+
+    The invariant is integrated up to q = 8/Rg (between 0.1 and 0.5 A^-1). The volume
+    obtained this way is much larger than the dry volume of the protein, so it cannot be
+    divided directly by 1.2. It is first corrected with the empirical relation of SAXSMoW
+    (Fischer et al. 2010), with the coefficients used in BioXTAS RAW.
+    Valid for folded proteins only. (0, 0, 0) if impossible.
+    """
+    limit = mw_q_limit(LIMIT_8RG, q, i, i0, rg)
+    m = q <= limit
+    if limit < 0.1 or np.count_nonzero(m) < 2:
+        return 0.0, 0.0, 0.0
     invariant = simpson(q[m]**2 * i[m], x=q[m])
     if invariant <= 0:
-        return 0.0, 0.0
-    volume = 2 * np.pi**2 * i0 / invariant
-    return volume, volume / POROD_A3_PER_DA
+        return 0.0, 0.0, 0.0
+    apparent = 2 * np.pi**2 * i0 / invariant
+    x = q[m][-1]
+    a = -2.114e6 * x**4 + 2.920e6 * x**3 - 1.472e6 * x**2 + 3.349e5 * x - 3.577e4
+    b = 12.09 * x**3 - 9.39 * x**2 + 3.03 * x + 0.29
+    corrected = max(a + b * apparent, 0.0)
+    return apparent, corrected, corrected / PROTEIN_A3_PER_DA

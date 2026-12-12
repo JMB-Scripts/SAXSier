@@ -1,7 +1,9 @@
 """
 bift: P(r) by Bayesian indirect Fourier transform (Hansen 2000), in pure Python + numba.
 
-Moved from Sexier v7.2 without any change to the formulas. Entry point: doBift().
+Moved from Sexier v7.2 without any change to the formulas. Entry points:
+- doBift(): finds the best Dmax and alpha, or the best alpha only if fixed_dmax is given
+- dmax_profile(): evidence around the best Dmax, to see how well the data define it
 Set abort_check (a threading.Event) to stop a running calculation.
 """
 import os
@@ -108,7 +110,7 @@ def getEvidenceOptimize(params, q, i, err, N, abort_check):
     evidence, _, _, _ = getEvidence(params, q, i, err, N)
     return -evidence
 
-def calc_bift_errors(opt_params, q, i, err, N, mc_runs=300, abort_check=threading.Event(), single_proc=False, nprocs=0):
+def calc_bift_errors(opt_params, q, i, err, N, mc_runs=300, abort_check=threading.Event(), single_proc=False, nprocs=0, vary_dmax=True):
     alpha_opt, dmax_opt = opt_params
     mult = 3.0
     ev_array, c_array = np.zeros(mc_runs), np.zeros(mc_runs)
@@ -119,6 +121,7 @@ def calc_bift_errors(opt_params, q, i, err, N, mc_runs=300, abort_check=threadin
     while run_mc:
         alpha_array = alpha_opt+0.1*alpha_opt*(np.random.random(mc_runs)-0.5)*mult
         dmax_array = dmax_opt+0.1*dmax_opt*(np.random.random(mc_runs)-0.5)*mult
+        if not vary_dmax: dmax_array[:] = dmax_opt
         alpha_array[0], dmax_array[0] = alpha_opt, dmax_opt
         pts = list(zip(alpha_array, dmax_array))
         results = []
@@ -158,7 +161,71 @@ def make_fit(q, r, pr):
     i = 4*np.pi*trapezoid(pr*sinc_qr, r, axis=1)
     return i
 
-def doBift(q, i, err, filename, npts, alpha_min, alpha_max, alpha_n, dmax_min, dmax_max, dmax_n, mc_runs, queue=None, abort_check=threading.Event(), single_proc=True, nprocs=0):
+def best_alpha(dmax, q, i, err, N, alpha_min, alpha_max, n=0):
+    """Best alpha (as a logarithm) for this Dmax and its evidence. n > 0: coarse search first."""
+    if n:
+        points = np.linspace(alpha_min, alpha_max, n)
+        k = int(np.argmax([getEvidence((a, dmax), q, i, err, N)[0] for a in points]))
+        alpha_min, alpha_max = points[max(k-1, 0)], points[min(k+1, n-1)]
+    res = scipy.optimize.minimize_scalar(
+        lambda a: -getEvidence((a, dmax), q, i, err, N)[0],
+        bounds=(alpha_min, alpha_max), method='bounded', options={'xatol': 0.05})
+    return res.x, -res.fun
+
+def dmax_profile(result, npts, abort_check=threading.Event()):
+    """
+    Evidence for the Dmax values around the result of doBift, with the best alpha for each.
+
+    Returns a dictionary: dmax, evidence (0 = best), best, sd (standard deviation of Dmax
+    weighted by the probability exp(evidence)), low and high: limits of the plausible values,
+    where the evidence is less than 2 below the best (95 % for a Gaussian distribution).
+    """
+    q, i, err, d = result['q'], result['i'], result['err'], result['details']
+    N = min(npts, len(q)//2) - 1
+    best = d['dmax']
+    found = {best: (d['alpha'], d['evidence'])}
+    step = 0.04 * best
+    while True:
+        for direction in (1, -1):
+            dmax, alpha, missing = best, d['alpha'], 0
+            top = max(e for _, e in found.values())
+            while 0.4*best < dmax + direction*step < 3*best:
+                if abort_check.is_set(): raise BiftAborted()
+                dmax = dmax + direction*step
+                # getEvidence multiplies the evidence by 30 when it has not converged: such a
+                # value says nothing about Dmax. Try other alphas, or else leave the point out.
+                def converged(e): return e > top - 10*abs(top)
+                new_alpha, evidence = best_alpha(dmax, q, i, err, N, alpha-1.5, alpha+1.5)
+                if not converged(evidence):
+                    new_alpha, evidence = best_alpha(dmax, q, i, err, N, alpha-3, alpha+3, 15)
+                if not converged(evidence):
+                    missing += 1
+                    if missing == 8: break
+                    continue
+                alpha = new_alpha
+                found[dmax] = (alpha, evidence)
+                top = max(top, evidence)
+                if evidence < top - 8: break
+        dmaxs = np.array(sorted(found))
+        ev = np.array([found[x][1] for x in dmaxs])
+        ev -= ev.max()
+        # A very well defined Dmax gives a narrow peak: it needs a smaller step
+        if np.count_nonzero(ev > -2) >= 5 or step < 0.004*best: break
+        step /= 3
+        found = {best: (d['alpha'], d['evidence'])}
+    p = np.exp(ev)
+    p /= p.sum()
+    mean = np.sum(p*dmaxs)
+    k, last = int(np.argmax(ev)), len(ev) - 1
+    a = b = k
+    while a > 0 and ev[a] > -2: a -= 1
+    while b < last and ev[b] > -2: b += 1
+    low = np.interp(-2, ev[a:a+2], dmaxs[a:a+2]) if a < k else dmaxs[k]
+    high = np.interp(-2, ev[b-1:b+1][::-1], dmaxs[b-1:b+1][::-1]) if b > k else dmaxs[k]
+    return dict(dmax=dmaxs, evidence=ev, best=dmaxs[k], sd=np.sqrt(np.sum(p*(dmaxs-mean)**2)),
+                low=float(low), high=float(high))
+
+def doBift(q, i, err, filename, npts, alpha_min, alpha_max, alpha_n, dmax_min, dmax_max, dmax_n, mc_runs, queue=None, abort_check=threading.Event(), single_proc=True, nprocs=0, fixed_dmax=None):
     start_idx = 0
     for j in range(i.size):
         if i[j] == 0 or err[j] == 0: start_idx = j+1
@@ -178,6 +245,7 @@ def doBift(q, i, err, filename, npts, alpha_min, alpha_max, alpha_n, dmax_min, d
     all_posteriors = np.zeros((dmax_points.size, alpha_points.size))
     N = npts - 1
     if abort_check.is_set(): return None
+    if fixed_dmax: dmax_points = []
     for d_idx, dmax in enumerate(dmax_points):
         pts = [(alpha, dmax) for alpha in alpha_points]
         results = []
@@ -188,9 +256,13 @@ def doBift(q, i, err, filename, npts, alpha_min, alpha_max, alpha_n, dmax_min, d
         if queue is not None: queue.put({'update': {'spoint': (d_idx+1)*len(alpha_points), 'tpoint': len(alpha_points)*len(dmax_points)}})
         if abort_check.is_set(): return None
     if queue is not None: queue.put({'update': {'status': 'Running minimization'}})
-    min_idx = np.unravel_index(np.argmax(all_posteriors, axis=None), all_posteriors.shape)
-    min_dmax, min_alpha = dmax_points[min_idx[0]], alpha_points[min_idx[1]]
-    opt_res = scipy.optimize.minimize(getEvidenceOptimize, (min_alpha, min_dmax), (q, i, err, N, abort_check), method='Powell')
+    if fixed_dmax:
+        alpha = best_alpha(fixed_dmax, q, i, err, N, alpha_min, alpha_max, alpha_n)[0]
+        opt_res = {'success': True, 'x': (alpha, fixed_dmax)}
+    else:
+        min_idx = np.unravel_index(np.argmax(all_posteriors, axis=None), all_posteriors.shape)
+        min_dmax, min_alpha = dmax_points[min_idx[0]], alpha_points[min_idx[1]]
+        opt_res = scipy.optimize.minimize(getEvidenceOptimize, (min_alpha, min_dmax), (q, i, err, N, abort_check), method='Powell')
     if abort_check.is_set(): return None
     if opt_res.get('success'):
         alpha, dmax = opt_res.get('x')
@@ -202,7 +274,7 @@ def doBift(q, i, err, filename, npts, alpha_min, alpha_max, alpha_n, dmax_min, d
             rg, i0 = np.sqrt(abs(area2/(2.*area))), area*4*np.pi
             fit, q_extrap = make_fit(q, r, pr), np.concatenate((np.arange(0, q[1]-q[0], q[1]), q))
             fit_extrap = make_fit(q_extrap, r, pr)
-            err_calc = calc_bift_errors((alpha, dmax), q, i, err, N, mc_runs, abort_check, single_proc, nprocs)
+            err_calc = calc_bift_errors((alpha, dmax), q, i, err, N, mc_runs, abort_check, single_proc, nprocs, vary_dmax=not fixed_dmax)
             if abort_check.is_set(): return None
             r_err, _, pr_err, a_res, d_res, c_res, ev_res, rg_res, i0_res = err_calc
             interp = scipy.interpolate.interp1d(r_err, pr_err, copy=False)
