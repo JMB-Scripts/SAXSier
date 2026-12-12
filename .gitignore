@@ -1,4 +1,7 @@
-# On ignore tout, sauf les scripts Python a la racine
+# On ignore tout, sauf les scripts Python a la racine et les fichiers du depot GitHub
 /*
 !/.gitignore
 !/*.py
+!/README.md
+!/LICENSE
+!/environment.yml

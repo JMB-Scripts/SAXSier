@@ -1,0 +1,180 @@
+## SAXSier Suite
+
+**To view everything at a glance**
+
+An integrated, user-friendly suite for reduction, analysis, and visualization of SAXS and SEC-SAXS data.
+
+The idea is to get a maximum of information through various plots (Guinier, Nomalized Kratky, Volume of Corelation) at a glance.
+
+All plots are automatically save as image and txt files in dedicated folder. This (at least for me) helps to keep an insightful trace of the analysis.
+
+> **New: version 5.** All the tools have been reworked, with two new ones: SAXSpectations (residuals of fits) and Dammif (ab initio models).
+> For now version 5 runs from the Python scripts. The standalone apps (macOS `.app` and Windows `.exe`) of version 5 will come later; those of version 4 are still available below.
+
+
+[A small **Wiki** is here](https://github.com/JMB-Scripts/SAXSier/wiki)
+
+📖 **Overview**
+
+<img width="612" height="740" alt="image" src="https://github.com/user-attachments/assets/8f1a1128-f3a5-4509-ac89-41ee9fb9d2e3" />
+
+*(Launcher of version 4)*
+
+
+SAXSier is a software toolkit designed to streamline the Small-Angle X-ray Scattering (SAXS) analysis pipeline. It facilitates buffer subtraction for SEC-SAXS, automated Guinier assessment, molecular weight estimation, Pair-Distance Distribution $P(r)$ calculations, comparison of fits and ab initio modelling, bridging the gap between raw beamline data and biophysical interpretation.
+
+The suite is built with Python 3.10, PySide6, and Matplotlib, ensuring a modern, responsive interface for both Windows MacOS and Linux
+
+🛠️ **Included Tools**
+
+SAXSier v5 includes six specialized modules accessible via a central launcher:
+
+**1. Ragtime (v6.0) - SEC-SAXS Analysis**
+
+Designed for Size-Exclusion Chromatography coupled with SAXS.
+
+Unified Visualization: I(0) vs Rg and I(0) vs MW for the whole elution, and for each frame the Form Factor, Guinier fit, Normalized Kratky plot and Volume of Correlation, in a single window.
+
+Select the best region of the peak with the mouse, then average it and keep it for further analysis.
+
+**2. Sexier (v8.1) - Detailed Structural Analysis**
+
+A comprehensive tool for analyzing single scattering profiles.
+
+Guinier & Kratky: Instant visualization of linearity and folding state (Rg, I(0)).
+
+P(r) Distribution: BIFT (Bayesian Indirect Fourier Transform), or GNOM if ATSAS is installed. $Dmax$ is found automatically or can be imposed, and a curve shows how well the data define it.
+
+Molecular Weight: Estimates MW using the Volume of Correlation ($V_c$) and the Porod volume.
+
+**3. SAXSting (v6.0) - Comparison & Averaging**
+
+Curve Superimposition: Compare multiple datasets visually, raw or normalized ($I/I_0$).
+
+All key parameters ($R_g$, MW, Kratky) are in one table to judge the differences between several scattering curves in a single glance.
+
+Averaging: Statistical averaging of selected curves with error propagation.
+
+**4. SubMe (v4.0) - Buffer Subtraction**
+
+Three methods, one tab each: average buffer, automatic linear baseline, manual linear baseline. The buffer zones are moved with the mouse.
+
+Visualization: Real-time preview of the subtracted signal, with the integral of the Volume of Correlation (a plateau is the sign of a good baseline).
+
+**5. SAXSpectations (v2.0) - Fits and Residuals** *(new)*
+
+Reads the fits of CRYSOL, DAMMIF, MONSA... (.fit, .fir) and shows the normalized residuals.
+
+Compares several models, recalculates χ², and detects systematic differences with the longest run test (used by CorMap).
+
+**6. Dammif (v1.0) - Ab initio Models** *(new)*
+
+Starts from a GNOM .out file (Sexier can write it). Runs several DAMMIF at the same time, averages the models with DAMAVER and refines the result with DAMMIN.
+
+Fits, shape and similarity of the models at a glance. Opens the models in PyMOL or ChimeraX.
+
+**Needs ATSAS**, see below.
+
+⚙️ **Installation**
+
+Clone or download this repository.
+
+Create the environment using the provided environment.yml file:
+
+```bash
+conda env create -f environment.yml
+```
+
+Activate the environment:
+
+```bash
+conda activate saxsier_env
+```
+
+Keep all the scripts in the same folder: they share common files (`saxs_common.py`, `saxs_plots.py`, `saxs_atsas.py`, `bift.py`).
+
+Run the launcher:
+
+```bash
+python SAXSier-v5.py
+```
+
+**Optional programs** (found automatically if they are installed)
+
+- [ATSAS](https://www.embl-hamburg.de/biosaxs/software.html), with a valid licence: needed by Dammif, and by Sexier for GNOM only. Developed with ATSAS 4.2.
+- PyMOL or ChimeraX: to open the models of Dammif.
+
+## 📥 Download
+
+**Version 5**: the standalone macOS app and Windows `.exe` are coming. In the meantime, use the Python scripts (see Installation).
+
+**Version 4** (previous version):
+
+**Mac** standalone version can be downloaded  :
+
+[here](https://cloud.univ-grenoble-alpes.fr/s/EXjXBqtzQf3MAsA)
+
+If the app doesn't start go to 
+	1.	Open System Settings (or System Preferences on older macOS versions).
+ 	2.	Go to Privacy & Security.
+ 	3.	Scroll down to the Security section.
+ 	4.	If macOS has blocked the app, you’ll see a message saying it was prevented from opening (I'm not a officla develloper).
+ 	5.	Click “Open Anyway” to allow the app to run.
+ 
+ **Windows** standalone can be found:
+ 
+ [here](https://cloud.univ-grenoble-alpes.fr/s/Cq6eRomfxwRLSF4)
+ 
+ **Linux**  standalone can be found
+ (coming soon)
+
+
+🧪 **Methodology & References**
+
+If you use SAXSier in your research, please cite the original works used within the software:
+
+Guinier Analysis ($R_g$ & $I_0$)
+
+Guinier, A. (1939). La diffraction des rayons X aux très petits angles: application à l'étude de phénomènes ultramicroscopiques. Annales de Physique, 11(12), 161-237.
+
+Molecular Weight (Volume of Correlation)
+
+Rambo, R. P., & Tainer, J. A. (2013). Accurate assessment of mass, models and resolution by small-angle scattering. Nature, 496(7446), 477-481.
+
+P(r) Distribution (BIFT)
+
+The $P(r)$ calculation in Sexier utilizes the Bayesian Indirect Fourier Transform.
+
+Hansen, S. (2000). Bayesian estimation of the pair distance distribution function from small-angle scattering data. Journal of Applied Crystallography, 33(6), 1415-1421.
+
+Glatter, O. (1977). A new method for the evaluation of small-angle scattering data. Journal of Applied Crystallography, 10(5), 415-421.
+
+Hopkins, J. B.  (2024). BioXTAS RAW 2: new developments for a free open-source program for small-angle scattering data reduction and analysis. . Journal of Applied Crystallography (2024), 57, 194-208.
+
+Porod volume correction
+
+Fischer, H., de Oliveira Neto, M., Napolitano, H. B., Polikarpov, I., & Craievich, A. F. (2010). Determination of the molecular weight of proteins in solution from a single small-angle X-ray scattering measurement on a relative scale. Journal of Applied Crystallography, 43(1), 101-109.
+
+Longest run test (CorMap)
+
+Franke, D., Jeffries, C. M., & Svergun, D. I. (2015). Correlation Map, a goodness-of-fit test for one-dimensional X-ray scattering spectra. Nature Methods, 12(5), 419-422.
+
+GNOM, DAMMIF, DAMAVER and DAMMIN are programs of the ATSAS package
+
+Svergun, D. I. (1992). Determination of the regularization parameter in indirect-transform methods using perceptual criteria. Journal of Applied Crystallography, 25(4), 495-503.
+
+Franke, D., & Svergun, D. I. (2009). DAMMIF, a program for rapid ab-initio shape determination in small-angle scattering. Journal of Applied Crystallography, 42(2), 342-346.
+
+Volkov, V. V., & Svergun, D. I. (2003). Uniqueness of ab initio shape determination in small-angle scattering. Journal of Applied Crystallography, 36(3), 860-864.
+
+Svergun, D. I. (1999). Restoring low resolution structure of biological macromolecules from solution scattering using simulated annealing. Biophysical Journal, 76(6), 2879-2886.
+
+**Special Thanks**: 
+
+Acknowledgment to Jesse B. Hopkins with Raw, by making everything available it helps me a lot .
+(for instence, clearly, I had  no idea how to code bift).
+
+📄 **License*** (because github ask for one)
+
+Basically be aware it has been coded by a stupid biochemist (for this matter me), so might be some problems...
+And do whatever you want to improve it. 
