@@ -1,124 +1,60 @@
 """
-Ragtime-v5.0: A tool for Size-Exclusion Chromatography Small-Angle X-ray Scattering (SEC-SAXS) data analysis.
+Ragtime v6.0: analysis of SEC-SAXS series (part of the SAXSier suite).
 
-This script provides a graphical user interface (GUI) built with PySide6 and Matplotlib
-to perform Guinier analysis on a series of SAXS profiles, typically from a SEC-SAXS experiment.
+WORKFLOW
+1. Select the folder of .dat files. The frame with the highest integral ("best" frame)
+   is analysed automatically and its Guinier range is applied to every frame.
+2. Change qmin/qmax if needed, then "Update Ragtime".
+3. Drag with the mouse on one of the two right-hand plots to choose the frames to merge.
+   The selection can be moved or resized, or typed in First/Last.
+4. "Extract & Average Peak" copies these frames to a new Peak-N folder and writes their average.
 
----
-SUMMARY OF FUNCTIONALITY:
----
-1.  **Ragtime Frame Selection**: The user can now specify a start and end frame to limit the
-    range of the Ragtime analysis, allowing for focused analysis on specific regions of the SEC profile.
-    If left blank, the analysis runs on all frames.
-2.  **MODIFICATION**: 4-panel plot layout updated to match the Sexier application for
-    visual consistency. The new layout is:
-    - Top-left: Form Factor
-    - Top-right: Guinier Fit (top) & Residuals (bottom)
-    - Bottom-left: Kratky Plot
-    - Bottom-right: Volume of Correlation (VC) Plot
+CONVENTIONS
+- Frame numbers are those of the file names, as in SubMe: the number in {braces}, otherwise
+  the last number. If they are missing or not unique, frames are numbered 1, 2, 3...
+- q is in A^-1. Files in nm^-1 are converted: see "q unit in files".
+- qmin/qmax are indices in the data, both included.
 
----
-PREVIOUS FUNCTIONALITY :
----
--   **Automated Unit Detection**: Automatically detects if q-values are in nm⁻¹ and converts to Å⁻¹.
--   **Direct Frame Navigation**: An input box allows jumping directly to a specific frame for analysis.
--   **Streamlined Peak Processing**: A single button extracts frames and calculates the weighted average,
-    creating an `average-XXX-YYY.dat` file.
--   **Data Loading**: Loads all '.dat' files from a directory in a background thread.
--   **Automated Guinier Analysis**: Identifies the best profile and finds the optimal Guinier region.
--   **Manual Guinier Analysis**: Allows users to manually select the q-range for the fit.
--   **Batch Processing (Ragtime Plot)**: Applies the fit range to all files to generate Rg/I(0) plots.
--   **Molecular Weight (MW) Estimation**: Estimates MW using the Volume of Correlation (Vc) method.
--   **Organized Output**: Saves all results in a dedicated "Ragtime-Results" folder.
+METHODS
+- Guinier: ln I(q) = ln I(0) - (Rg^2 / 3) q^2
+- MW (proteins): Vc = I(0) / integral(q.I(q) dq) ; MW = Vc^2 / Rg / 0.1231
+  The upper limit of the integral is chosen in "MW up to q" (see saxs_common.mw_q_limit).
+  8/Rg and log(I0/I(q)) are calculated on the best frame, and the same limit is used for
+  every frame so that their MW can be compared.
+- Average: each frame is divided by its own I(0), then weighted by 1/sigma^2.
 
----
-ASSOCIATED MATHEMATICS:
----
--   **Guinier Approximation**: For small q values, the scattering intensity I(q) of a particle
-    can be approximated by the Guinier equation:
-        I(q) = I(0) * exp(-((q*Rg)^2)/3)
-
-    By taking the natural logarithm, we get a linear equation:
-        ln(I(q)) = ln(I(0)) - (Rg^2 / 3) * q^2
-
--   **Molecular Weight (MW) Estimation**: The molecular weight (MW) is estimated using the Porod invariant (Q_R)
-    and the volume of correlation (Vc), where:
-    -   Vc = I(0) / integral(q*I(q) dq) from 0 to infinity. (Here, we integrate to q=0.3 Å⁻¹)
-    -   Q_R = Vc^2 / Rg
-    -   MW ≈ Q_R / 0.1231 (for proteins, in Da, assuming q is in Å⁻¹)
-
+OUTPUT, next to the data folder
+- Ragtime-Results/ : Guinier_Analysis.png, Ragtime_Analysis.png/.svg, Ragtime_Results.txt
+- Peak-N/          : copies of the frames and average-FIRST-LAST.dat (q in A^-1, I(0) = 1)
 """
-import matplotlib
-# This line MUST be before the pyplot import to ensure the correct backend is loaded.
-# 'QtAgg' tells Matplotlib to use the Qt backend, making it compatible with PySide6.
-matplotlib.use('QtAgg')
+import os
+import shutil
+
+from saxs_common import (
+    BLUE, LIGHT_BLUE, RED, DARK_RED, NOTE_BG,
+    set_role, run_standalone, read_dat, is_nm, parse_frame_number,
+    guinier_fit, find_guinier_region, mw_from_vc, vc_integral,
+    MW_LIMITS, LIMIT_MANUAL, mw_q_limit,
+)
 
 import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.figure import Figure
+import matplotlib
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from scipy.stats import linregress
-from scipy import integrate
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-                             QLabel, QPushButton, QLineEdit, QFileDialog, QMessageBox,
-                             QGridLayout, QFrame)
-# Qt.QtCore contains core non-GUI functionality, including threading and signals
-from PySide6.QtCore import Qt, QThread, Signal, Slot
+from matplotlib.figure import Figure
+from matplotlib.widgets import SpanSelector
+from scipy.integrate import simpson
 
-import os
-import sys
-import re  # Regular expressions for parsing filenames
-import shutil  # For copying files (peak extraction)
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtWidgets import (
+    QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMainWindow, QMessageBox, QPushButton, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
+)
 
-
-###############################################
-#
-# Helper Functions & Worker Threads
-#
-###############################################
-
-def _read_dat_file(file_path):
-    """
-    Reads a SAXS .dat file (typically 3-column: q, I, Err).
-    Skips any lines starting with '#' or empty lines.
-    Performs basic validation to ensure data is numeric and not NaN.
-    """
-    valid_data_rows = []
-    try:
-        with open(file_path, 'r') as f:
-            for line in f:
-                # Skip header or empty lines
-                if not line.strip() or line.strip().startswith('#'):
-                    continue
-                parts = line.strip().split()
-                if len(parts) >= 3:
-                    try:
-                        # Try to convert the first 3 columns to floats
-                        q, i, err = map(float, parts[:3])
-                        # Skip rows with NaN (Not a Number) values
-                        if np.isnan(q) or np.isnan(i) or np.isnan(err):
-                            continue
-                        valid_data_rows.append([q, i, err])
-                    except ValueError:
-                        # Skip lines that cannot be converted to float
-                        continue
-    except Exception as e:
-        print(f"❌ Error reading file {os.path.basename(file_path)}: {e}")
-        return None
-    if not valid_data_rows:
-        print(f"⚠️ No valid data found in {os.path.basename(file_path)}")
-        return None
-    # Return the data as a NumPy array for efficient numerical operations
-    return np.array(valid_data_rows, dtype=np.float64)
+UNIT_AUTO, UNIT_A, UNIT_NM = "Auto", "Å⁻¹", "nm⁻¹"
 
 
 class FileLoadingThread(QThread):
-    """
-    A QThread worker for loading all .dat files from a directory.
-    This runs in the background to prevent the GUI from freezing ("Not Responding")
-    when loading hundreds or thousands of files.
-    """
-    # Signal(list) defines a signal that will emit a Python list when finished.
+    """Reads every .dat file of a folder in the background."""
     loading_finished = Signal(list)
 
     def __init__(self, directory):
@@ -126,1305 +62,813 @@ class FileLoadingThread(QThread):
         self.directory = directory
 
     def run(self):
-        """This is the entry point for the thread."""
-        all_files_data = []
+        files = []
         try:
-            # Get all files ending in .dat and sort them (usually by frame number)
-            filenames = sorted([f for f in os.listdir(self.directory) if f.endswith(".dat")])
-        except FileNotFoundError:
-            print(f"❌ Directory not found: {self.directory}")
-            self.loading_finished.emit([])  # Emit empty list on failure
-            return
-
-        for filename in filenames:
-            file_path = os.path.join(self.directory, filename)
-            data = _read_dat_file(file_path)
-            if data is not None and data.size > 0:
-                # Append a tuple: (filename, numpy_array_of_data)
-                all_files_data.append((filename, data))
-
-        # Emit the signal with the final list of all loaded data
-        self.loading_finished.emit(all_files_data)
+            names = sorted(f for f in os.listdir(self.directory) if f.endswith(".dat"))
+        except OSError as e:
+            print(f"Cannot read {self.directory}: {e}")
+            names = []
+        # An average written by Ragtime is not a frame of the series
+        names = [n for n in names if not n.startswith("average-")]
+        for name in names:
+            try:
+                files.append((name, read_dat(os.path.join(self.directory, name))))
+            except (OSError, ValueError) as e:
+                print(f"Skipped: {e}")
+        self.loading_finished.emit(files)
 
 
-class PeakAveragingThread(QThread):
+def average_normalized(curves):
     """
-    A QThread worker for averaging SAXS data files.
-    This is also run in the background as interpolation and averaging can be slow.
+    Weighted average of curves already divided by their I(0).
+    If all curves share the same q values they are used as they are,
+    otherwise they are interpolated on the q values of the first one.
+    Returns an (n, 3) array: q, I, error.
     """
-    # Signal(str) will emit a status message (string) upon completion.
-    averaging_finished = Signal(str)
-
-    def __init__(self, peak_directory, i0_values_map=None, start_frame=None, end_frame=None):
-        super().__init__()
-        self.peak_directory = peak_directory
-        # i0_values_map contains I(0) for each file, used for normalization
-        self.i0_values_map = i0_values_map if i0_values_map is not None else {}
-        self.start_frame = start_frame
-        self.end_frame = end_frame
-
-    def run(self):
-        all_q_values = []
-        files_to_process = []
-
-        filenames_in_peak_folder = sorted([f for f in os.listdir(self.peak_directory) if f.endswith(".dat")])
-        if not filenames_in_peak_folder:
-            self.averaging_finished.emit(f"No .dat files found in {self.peak_directory}")
-            return
-
-        # First pass: read all files and determine a common q-range
-        for filename in filenames_in_peak_folder:
-            file_path = os.path.join(self.peak_directory, filename)
-            data = _read_dat_file(file_path)
-            if data is not None:
-                files_to_process.append((filename, data))
-                all_q_values.extend(data[:, 0])
-
-        if not files_to_process:
-            self.averaging_finished.emit("No valid data found in selected peak files for averaging.")
-            return
-
-        # Create a common, high-resolution q-grid to interpolate all data onto
-        q_min_common = np.min(all_q_values)
-        q_max_common = np.max(all_q_values)
-        common_q_grid = np.linspace(q_min_common, q_max_common, 1000)
-
-        sum_I_over_err_sq = np.zeros_like(common_q_grid)
-        sum_one_over_err_sq = np.zeros_like(common_q_grid)
-
-        # Second pass: normalize, interpolate, and sum for weighted average
-        for filename, data in files_to_process:
-            q, I, Err = data[:, 0], data[:, 1], data[:, 2]
-
-            # Get the I(0) for this file from the Ragtime analysis
-            i0_for_file = self.i0_values_map.get(filename)
-
-            # Normalize data by I(0) if available
-            if i0_for_file is not None and i0_for_file > 0:
-                I_normalized = I / i0_for_file
-                Err_normalized = Err / i0_for_file
-            else:
-                # Fallback if I(0) wasn't calculated (e.g., bad fit)
-                print(f"Warning: I(0) not found for {filename}. Using unnormalized data.")
-                I_normalized = I
-                Err_normalized = Err
-
-            # Interpolate I and Err onto the common q-grid
-            interp_I = np.interp(common_q_grid, q, I_normalized, left=np.nan, right=np.nan)
-            interp_Err = np.interp(common_q_grid, q, Err_normalized, left=np.nan, right=np.nan)
-
-            # --- Weighted Average Calculation ---
-            # This loop performs the summation part of the weighted average formula:
-            #   Avg_I = SUM( I_i / Err_i^2 ) / SUM( 1 / Err_i^2 )
-            # We are calculating the numerator and denominator sums separately.
-            for i, (iq, ierr) in enumerate(zip(interp_I, interp_Err)):
-                if not np.isnan(iq) and not np.isnan(ierr) and ierr > 0:
-                    weight = 1 / (ierr**2)
-                    sum_I_over_err_sq[i] += iq * weight
-                    sum_one_over_err_sq[i] += weight
-
-        # Initialize arrays with NaN
-        avg_I = np.full_like(common_q_grid, np.nan)
-        err_on_mean = np.full_like(common_q_grid, np.nan)
-
-        # Final division step of the weighted average
-        valid_indices = sum_one_over_err_sq > 0
-        avg_I[valid_indices] = sum_I_over_err_sq[valid_indices] / sum_one_over_err_sq[valid_indices]
-        
-        # --- Error Propagation ---
-        # The error on the weighted mean is:
-        #   Err_avg = 1 / sqrt( SUM( 1 / Err_i^2 ) )
-        err_on_mean[valid_indices] = 1 / np.sqrt(sum_one_over_err_sq[valid_indices])
-
-        # Filter out any remaining NaN values
-        final_mask = ~np.isnan(avg_I)
-        final_q = common_q_grid[final_mask]
-        final_avg_I = avg_I[final_mask]
-        final_err = err_on_mean[final_mask]
-
-        if not final_q.size:
-            self.averaging_finished.emit("Failed to average data. No common valid q-points found.")
-            return
-
-        # Save the final averaged data
-        output_filename = os.path.join(self.peak_directory, f"average-{self.start_frame}-{self.end_frame}.dat")
-        try:
-            np.savetxt(output_filename, np.c_[final_q, final_avg_I, final_err],
-                       fmt="%.6e", header="q\tI(q) (Normalized)\tError (Normalized)", comments="# ")
-            self.averaging_finished.emit(f"Successfully averaged and saved normalized data to {output_filename}")
-        except Exception as e:
-            self.averaging_finished.emit(f"Error saving averaged file: {e}")
+    q = curves[0][:, 0]
+    same_q = all(len(c) == len(q) and np.allclose(c[:, 0], q, rtol=1e-6, atol=0) for c in curves)
+    weight_sum, value_sum = np.zeros_like(q), np.zeros_like(q)
+    for c in curves:
+        if same_q:
+            i, err = c[:, 1], c[:, 2]
+        else:
+            i = np.interp(q, c[:, 0], c[:, 1], left=np.nan, right=np.nan)
+            err = np.interp(q, c[:, 0], c[:, 2], left=np.nan, right=np.nan)
+        ok = np.isfinite(i) & np.isfinite(err) & (err > 0)
+        weight = 1 / err[ok]**2
+        weight_sum[ok] += weight
+        value_sum[ok] += i[ok] * weight
+    ok = weight_sum > 0
+    if not ok.any():
+        raise ValueError("No usable point: the frames have no positive error values.")
+    return np.c_[q[ok], value_sum[ok] / weight_sum[ok], 1 / np.sqrt(weight_sum[ok])]
 
 
 ###############################################
-#
-# Main Application Class
-#
+# Plots of one frame. Each function draws in the given figure (or part of a figure).
+###############################################
+
+def draw_form_factor(fig, r):
+    ax = fig.subplots()
+    ax.plot(r['q'], r['i'], c=BLUE, lw=1)
+    ax.set_yscale('log')
+    # A few points close to zero must not squash the curve towards the top
+    positive = r['i'][r['i'] > 0]
+    ax.set_ylim(np.percentile(positive, 2) / 3, positive.max() * 2)
+    ax.grid(True, alpha=0.5)
+    ax.set(title='Form Factor', xlabel='q (Å⁻¹)', ylabel='I(q)')
+
+
+def draw_guinier(fig, r):
+    fit, part = r['fit'], slice(r['fit'].imin, r['fit'].imax + 1)
+    ok = r['i'][part] > 0
+    q, i, err = r['q'][part][ok], r['i'][part][ok], r['err'][part][ok]
+    ax, ax_res = fig.subplots(2, 1, sharex=True, gridspec_kw={'height_ratios': [3, 1]})
+
+    ax.errorbar(q**2, np.log(i), yerr=err / i, fmt='o', ms=3, c=BLUE, label='exp.')
+    ax.plot(fit.q**2, fit.ln_fit, c=DARK_RED, label='Fit', zorder=3)
+    ax.set(title='Guinier', ylabel='ln I(q)')
+    ax.legend(loc='upper right')
+    ax.text(0.04, 0.05,
+            f'Rg = {fit.rg:.2f} ± {fit.rg_err:.2f} Å\nI(0) = {fit.i0:.2e}\n'
+            f'q·Rg: {fit.qmin_rg:.2f}–{fit.qmax_rg:.2f}',
+            transform=ax.transAxes, ha='left', va='bottom',
+            bbox=dict(boxstyle='round', fc=NOTE_BG, alpha=0.7))
+
+    ax_res.plot(fit.q**2, fit.residuals, 'o', ms=2, c=BLUE)
+    ax_res.axhline(0, c=DARK_RED, lw=1)
+    ax_res.set(xlabel='q² (Å⁻²)', ylabel='Res/σ')
+    ax_res.ticklabel_format(style='sci', axis='x', scilimits=(0, 0))
+
+
+def draw_kratky(fig, r):
+    fit = r['fit']
+    x = r['q'] * fit.rg
+    y = x**2 * r['i'] / fit.i0
+    ax = fig.subplots()
+    ax.plot(x, y, c=RED, lw=1)
+    # Globular protein: maximum 1.1 at q.Rg = sqrt(3)
+    ax.axvline(np.sqrt(3), c='grey', ls='--')
+    ax.axhline(1.1, c='grey', ls='--')
+    # Height set by the useful part of the curve, not by the noise at high q
+    useful = y[x <= 6]
+    ax.set_ylim(0, np.clip(1.25 * useful.max(), 1.5, 5) if useful.size else 2)
+    ax.grid(True, alpha=0.5)
+    ax.set(title='Kratky', xlabel='q·Rg', ylabel='(q·Rg)²·I(q)/I(0)')
+
+
+def draw_vc(fig, r):
+    q, i = r['q'], r['i']
+    ax = fig.subplots()
+    ax_int = ax.twinx()
+    line1, = ax.plot(q, q * i, c=BLUE, lw=1, label='q·I(q)')
+    line2, = ax_int.plot(q, vc_integral(q, i), c=RED, label='Integral')
+    ax.axvline(r['q_limit'], c=LIGHT_BLUE, ls='--')
+    ax.set_ylim(bottom=0)
+    ax_int.set_ylim(bottom=0)
+    ax.grid(True, alpha=0.5)
+    ax.set(title='Volume of Correlation', xlabel='q (Å⁻¹)', ylabel='q·I(q)')
+    ax.tick_params(axis='y', labelcolor=BLUE)
+    ax_int.tick_params(axis='y', labelcolor=RED)
+    for a in (ax, ax_int):
+        a.ticklabel_format(style='sci', axis='y', scilimits=(0, 0))
+    ax_int.legend(handles=[line1, line2], loc='center right')
+    ax_int.text(0.96, 0.05, f"MW (q<{r['q_limit']:.2f}): {r['mw'] / 1000:,.1f} kDa",
+                transform=ax_int.transAxes, ha='right', va='bottom',
+                bbox=dict(boxstyle='round', fc=NOTE_BG, alpha=0.7))
+
+
+def draw_overview(fig, r):
+    parts = fig.subfigures(2, 2)
+    draw_form_factor(parts[0, 0], r)
+    draw_guinier(parts[0, 1], r)
+    draw_kratky(parts[1, 0], r)
+    draw_vc(parts[1, 1], r)
+
+
+# (tab name, drawing function, font size)
+TABS = [
+    ("Overview", draw_overview, 8),
+    ("Form Factor", draw_form_factor, 11),
+    ("Guinier", draw_guinier, 11),
+    ("Kratky", draw_kratky, 11),
+    ("Vc", draw_vc, 11),
+]
+
+
+###############################################
+# Main window
 ###############################################
 
 class SAXSAnalysisApp(QMainWindow):
-    """
-    The main application window. QMainWindow provides a standard window
-    with menus, toolbars, etc. (though we only use a central widget).
-    """
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Ragtime Sec-SAXS Analysis")
-        self.setGeometry(100, 100, 1600, 800)  # x, y, width, height
-        self.central_widget = QWidget()
-        self.setCentralWidget(self.central_widget)
+        self.setWindowTitle("JMB-Scripts: Ragtime v6.0, SEC-SAXS analysis")
 
-        # --- Initialize class variables ---
-        self.directory_path = None  # Path to the folder with .dat files
-        self.raw_files_data = []    # List of (filename, data) tuples, as read
-        self.files_data = []        # List of (filename, data) tuples, after q-conversion
-        self.best_file = None       # Filename of the "best" profile
-        self.best_file_index = None # Index of the "best" profile
-        self.current_file_index = None # Index of the currently viewed profile
-        self.data = None            # NumPy array of the currently viewed profile
-        self.MW = None              # Molecular Weight of the current profile
-        self.last_peak_folder = None # Path to the most recently created Peak-X folder
-        self.file_i0_values = {}    # Dictionary to store {filename: I(0)} for averaging
-        
-        # Reference values from the "best" file's auto-analysis
-        self.reference_rg = None
-        self.reference_mw = None
-        self.reference_i0 = None
-        
-        self.ax_integral = None # Placeholder for the VC plot's twin axis
-        self.v_lines_2panel = [] # Vertical marker to visualise the current frame
-        
-        
+        self.worker = None
+        self.spans = []
+        self._clear_data()
+        self._build_ui()
 
-        # This creates a 2x2 grid of axes (subplots)
-        self.fig4panel, axes_flat = plt.subplots(2, 2, figsize=(8, 8))
-        
-        self.axA = axes_flat[0, 0] # Top-left: Form Factor
-        self.axC = axes_flat[1, 0] # Bottom-left: Kratky
-        self.axD = axes_flat[1, 1] # Bottom-right: VC
-        
-        # --- Create nested gridspec for Guinier + Residuals (top-right) ---
-        # This is a more advanced Matplotlib trick.
-        # 1. Get the gridspec (layout manager) of the main 2x2 grid.
-        gs = axes_flat[0, 1].get_gridspec()
-        # 2. Remove the original top-right axes.
-        axes_flat[0, 1].remove()
-        # 3. Create a *new* 2x1 sub-grid *inside* the top-right cell.
-        gs_nested = gs[0, 1].subgridspec(2, 1, height_ratios=[3, 1], hspace=0.05)
-        # 4. Add the two new subplots to this nested grid.
-        self.axB = self.fig4panel.add_subplot(gs_nested[0]) # Top: Guinier
-        self.axB_res = self.fig4panel.add_subplot(gs_nested[1], sharex=self.axB) # Bottom: Residual
-        
-        # Store all axes for easy clearing later
-        self.all_4panel_axes = [self.axA, self.axB, self.axB_res, self.axC, self.axD]
-        
-        # FigureCanvasQTAgg is the Qt widget that displays the Matplotlib figure
-        self.canvas4panel = FigureCanvasQTAgg(self.fig4panel)
-        # --- END MODIFICATION ---
+        # Guinier_Analysis.png is saved once browsing stops, not at every frame
+        self.save_timer = QTimer(self)
+        self.save_timer.setSingleShot(True)
+        self.save_timer.setInterval(800)
+        self.save_timer.timeout.connect(self._save_overview)
 
-        # The 2-panel plot for Ragtime results (Rg/I0 vs frame)
-        self.fig2panel = Figure(figsize=(8, 8), constrained_layout=True)
-        self.canvas2panel = FigureCanvasQTAgg(self.fig2panel)
+        screen = self.screen().availableGeometry()
+        self.resize(min(1600, int(screen.width() * 0.97)), min(850, int(screen.height() * 0.92)))
+        self.reset()
 
-        # Create and arrange all the GUI widgets
-        self.setup_ui()
+    def _clear_data(self):
+        self.directory_path = None
+        self.raw_files = []           # [(file name, data as read)]
+        self.files_data = []          # [(file name, data with q in A^-1)]
+        self.frames = np.array([], dtype=int)  # frame number of each file
+        self.best_index = None
+        self.current_index = None
+        self.result = None            # everything needed to plot the current frame
+        self.reference = None         # Guinier fit of the best frame
+        self.q_limit = 0.3            # upper limit of the Vc integral, A^-1
+        self.batch = None             # index, frame, i0, rg, mw arrays of the last Ragtime run
+        self.ragtime_axes = []
+        self.frame_markers = []
 
     @property
     def output_path(self):
-        """
-        A @property makes this method behave like an attribute (e.g., self.output_path).
-        It defines the path for the 'Ragtime-Results' folder, creating it if needed.
-        The folder is located one level *above* the selected data directory.
-        """
         if not self.directory_path:
             return None
-        # os.path.dirname(self.directory_path) gets the parent folder
         path = os.path.join(os.path.dirname(self.directory_path), "Ragtime-Results")
-        os.makedirs(path, exist_ok=True) # Doesn't error if the folder already exists
+        os.makedirs(path, exist_ok=True)
         return path
 
-    def setup_ui(self):
-        """
-        Creates and arranges all the widgets in the main window.
-        """
-        # The main layout is horizontal (HBox): [4-panel plot] [Controls] [2-panel plot]
-        main_layout = QHBoxLayout(self.central_widget)
+    # --- Interface ---
 
-        # --- Center Control Panel ---
-        # QFrame adds a visual border
-        control_widget = QFrame()
-        # QVBoxLayout arranges widgets vertically
-        control_layout = QVBoxLayout(control_widget)
-        control_widget.setFrameStyle(QFrame.StyledPanel | QFrame.Raised)
-        control_widget.setMaximumWidth(260) # Fix the width of the control panel
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QHBoxLayout(central)
+        layout.setContentsMargins(8, 8, 8, 8)
 
-        # --- Widgets for file browsing ---
-        self.browse_button = QPushButton("Select Data Folder")
-        self.browse_button.clicked.connect(self.browse_directory)
-        self.folder_label = QLabel("Selected Folder: None")
-        self.folder_label.setWordWrap(True) # Allow text to wrap to new lines
+        self.tabs = QTabWidget()
+        self.canvases = []
+        for name, _, _ in TABS:
+            canvas = self._new_canvas()
+            self.canvases.append(canvas)
+            self.tabs.addTab(canvas, name)
+        self.outdated = set()         # tabs to redraw when they are shown
+        self.tabs.currentChanged.connect(self._draw_current_tab)
 
-        self.file_label = QLabel("No file selected")
+        self.ragtime_canvas = self._new_canvas()
+
+        layout.addWidget(self.tabs, stretch=1)
+        layout.addWidget(self._build_controls())
+        layout.addWidget(self.ragtime_canvas, stretch=1)
+
+    def _new_canvas(self):
+        # The constrained layout is computed again each time the window is resized
+        canvas = FigureCanvasQTAgg(Figure(layout='constrained'))
+        canvas.setMinimumSize(250, 250)
+        canvas.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        canvas.mpl_connect('motion_notify_event', self._show_cursor)
+        return canvas
+
+    def _build_controls(self):
+        panel = QFrame()
+        panel.setFixedWidth(260)
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(4, 0, 4, 0)
+        box.setSpacing(5)
+
+        def button(text, slot, role=None):
+            b = QPushButton(text)
+            b.clicked.connect(lambda: slot())
+            return set_role(b, role) if role else b
+
+        def entries(*labels):
+            """Adds a row of 'label [entry]' pairs and returns the entries."""
+            row, result = QHBoxLayout(), []
+            for text in labels:
+                entry = QLineEdit()
+                row.addWidget(QLabel(text))
+                row.addWidget(entry)
+                result.append(entry)
+            box.addLayout(row)
+            return result
+
+        def section(text):
+            box.addSpacing(8)
+            box.addWidget(QLabel(f"<b>{text}</b>"))
+
+        # Data
+        self.browse_button = button("Select Data Folder", self.browse_directory)
+        box.addWidget(self.browse_button)
+        self.folder_label = set_role(QLabel(), "hint")
+        self.folder_label.setWordWrap(True)
+        box.addWidget(self.folder_label)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("q unit in files:"))
+        self.unit_combo = QComboBox()
+        self.unit_combo.addItems([UNIT_AUTO, UNIT_A, UNIT_NM])
+        self.unit_combo.activated.connect(self._on_unit_changed)
+        row.addWidget(self.unit_combo, stretch=1)
+        box.addLayout(row)
+        self.unit_label = set_role(QLabel(), "hint")
+        box.addWidget(self.unit_label)
+
+        # Current frame
+        section("Frame")
+        self.file_label = QLabel()
         self.file_label.setWordWrap(True)
+        box.addWidget(self.file_label)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.prev_button = button("<", lambda: self.show_index(self.current_index - 1), "secondary")
+        self.next_button = button(">", lambda: self.show_index(self.current_index + 1), "secondary")
+        self.best_button = button("Best", self.show_best, "secondary")
+        self.frame_entry = QLineEdit()
+        self.frame_entry.setPlaceholderText("No.")
+        self.goto_button = button("Go", self.show_typed_frame, "secondary")
+        self.frame_entry.returnPressed.connect(self.show_typed_frame)
+        for w in (self.prev_button, self.best_button, self.next_button,
+                  self.frame_entry, self.goto_button):
+            row.addWidget(w)
+        box.addLayout(row)
+        self.result_label = QLabel()
+        box.addWidget(self.result_label)
 
-        control_layout.addWidget(self.browse_button)
-        control_layout.addWidget(self.folder_label)
-        control_layout.addWidget(self.file_label)
-        
-        # --- Widgets for file navigation ---
-        nav_layout = QHBoxLayout() # Horizontal layout for buttons
-        self.prev_file_button = QPushButton("<-")
-        self.best_file_button = QPushButton("Best")
-        self.next_file_button = QPushButton("->")
-        
-        self.frame_num_entry = QLineEdit() # Text input box
-        self.frame_num_entry.setPlaceholderText("Frame #")
-        self.frame_num_entry.setMaximumWidth(60)
-        self.goto_frame_button = QPushButton("Go")
-        
-        # .clicked.connect(...) links a button click to a class method
-        self.prev_file_button.clicked.connect(self.show_prev_file)
-        self.best_file_button.clicked.connect(self.show_best_file)
-        self.next_file_button.clicked.connect(self.show_next_file)
-        self.goto_frame_button.clicked.connect(self.show_specific_frame)
-        
-        nav_layout.addWidget(self.prev_file_button)
-        nav_layout.addWidget(self.best_file_button)
-        nav_layout.addWidget(self.next_file_button)
-        nav_layout.addStretch() # Pushes subsequent widgets to the right
-        nav_layout.addWidget(self.frame_num_entry)
-        nav_layout.addWidget(self.goto_frame_button)
-        
-        control_layout.addLayout(nav_layout)
-        control_layout.addSpacing(10) # Add 10px vertical space
+        section("Guinier range (index)")
+        self.qmin_entry, self.qmax_entry = entries("qmin", "qmax")
+        self.update_button = button("Update Ragtime", self.update_reference)
+        box.addWidget(self.update_button)
 
-        # --- Widgets for Guinier analysis inputs ---
-        # QGridLayout arranges widgets in a grid (row, col)
-        input_grid = QGridLayout()
-        self.qmin_label = QLabel("qmin index:")
-        self.qmin_entry = QLineEdit()
-        self.qmax_label = QLabel("qmax index:")
-        self.qmax_entry = QLineEdit()
+        row = QHBoxLayout()
+        row.addWidget(QLabel("MW up to q"))
+        self.limit_combo = QComboBox()
+        self.limit_combo.addItems(MW_LIMITS)
+        self.limit_combo.setToolTip(
+            "Upper limit of the Vc integral (Å⁻¹).\n"
+            "8/Rg and log(I0/I(q)) are calculated on the best frame and used for all frames.")
+        self.limit_combo.activated.connect(self._on_limit_chosen)
+        self.limit_entry = QLineEdit()
+        self.limit_entry.setFixedWidth(54)
+        self.limit_entry.setEnabled(False)
+        self.limit_entry.editingFinished.connect(self._on_limit_changed)
+        row.addWidget(self.limit_combo, stretch=1)
+        row.addWidget(self.limit_entry)
+        box.addLayout(row)
 
-        input_grid.addWidget(self.qmin_label, 0, 0)
-        input_grid.addWidget(self.qmin_entry, 0, 1)
-        input_grid.addWidget(self.qmax_label, 1, 0)
-        input_grid.addWidget(self.qmax_entry, 1, 1)
-        control_layout.addLayout(input_grid)
+        section("Analysis range (optional)")
+        self.start_entry, self.end_entry = entries("Start", "End")
+        self.run_button = button("Run Ragtime", self.run_ragtime)
+        box.addWidget(self.run_button)
 
-        self.manual_guinier_button = QPushButton("Update Ragtime")
-        self.manual_guinier_button.clicked.connect(self.manual_guinier_analysis)
-        control_layout.addWidget(self.manual_guinier_button)
-        control_layout.addSpacing(10)
-        
-        # --- Widgets for Ragtime analysis range ---
-        control_layout.addWidget(QLabel("Ragtime Analysis Range (optional)"))
-        ragtime_range_layout = QGridLayout()
-        self.ragtime_start_frame_entry = QLineEdit()
-        self.ragtime_end_frame_entry = QLineEdit()
-        ragtime_range_layout.addWidget(QLabel("Start frame:"), 0, 0)
-        ragtime_range_layout.addWidget(self.ragtime_start_frame_entry, 0, 1)
-        ragtime_range_layout.addWidget(QLabel("End frame:"), 1, 0)
-        ragtime_range_layout.addWidget(self.ragtime_end_frame_entry, 1, 1)
-        control_layout.addLayout(ragtime_range_layout)
+        section("Frames to merge")
+        self.first_entry, self.last_entry = entries("First", "Last")
+        self.first_entry.editingFinished.connect(self._draw_selection)
+        self.last_entry.editingFinished.connect(self._draw_selection)
+        self.selection_label = QLabel()
+        box.addWidget(self.selection_label)
+        self.extract_button = button("Extract && Average Peak", self.extract_and_average)
+        box.addWidget(self.extract_button)
 
-        self.apply_to_all_button = QPushButton("Run Ragtime")
-        self.apply_to_all_button.clicked.connect(self.apply_to_all)
-        control_layout.addWidget(self.apply_to_all_button)
-        control_layout.addSpacing(10)
+        box.addStretch()
+        row = QHBoxLayout()
+        row.addWidget(button("Reset", self.reset, "secondary"))
+        row.addWidget(button("Quit", self.close, "danger"))
+        box.addLayout(row)
+        self.coord_label = set_role(QLabel(), "hint")
+        self.coord_label.setAlignment(Qt.AlignCenter)
+        box.addWidget(self.coord_label)
+        return panel
 
-        # --- Labels to display results ---
-        self.rg_label = QLabel("Rg: ")
-        self.i0_label = QLabel("I(0): ")
-        self.qmin_rg_label = QLabel("qmin*Rg: ")
-        self.qmax_rg_label = QLabel("qmax*Rg: ")
-        self.mw_label = QLabel("MW: ")
+    def _enable_buttons(self, enabled):
+        for b in (self.update_button, self.run_button, self.extract_button,
+                  self.best_button, self.goto_button):
+            b.setEnabled(enabled)
+        i = self.current_index
+        self.prev_button.setEnabled(enabled and i is not None and i > 0)
+        self.next_button.setEnabled(enabled and i is not None and i < len(self.files_data) - 1)
 
-        control_layout.addWidget(self.rg_label)
-        control_layout.addWidget(self.i0_label)
-        control_layout.addWidget(self.qmin_rg_label)
-        control_layout.addWidget(self.qmax_rg_label)
-        control_layout.addWidget(self.mw_label)
-        control_layout.addSpacing(10)
+    def _show_cursor(self, event):
+        if event.inaxes:
+            self.coord_label.setText(f"x = {event.xdata:.4g}   y = {event.ydata:.4g}")
+        else:
+            self.coord_label.setText("")
 
-        # --- Widgets for peak extraction ---
-        control_layout.addWidget(QLabel("Peak Processing"))
-        layout_peak = QGridLayout()
-        self.first_frame_entry = QLineEdit()
-        self.last_frame_entry = QLineEdit()
-        layout_peak.addWidget(QLabel("First frame:"),0,0)
-        layout_peak.addWidget(self.first_frame_entry,0,1)
-        layout_peak.addWidget(QLabel("Last frame:"),1,0)
-        layout_peak.addWidget(self.last_frame_entry,1,1)
-        control_layout.addLayout(layout_peak)
-
-        self.extract_and_average_button = QPushButton("Extract & Average Peak")
-        self.extract_and_average_button.clicked.connect(self.extract_and_average_peak)
-        control_layout.addWidget(self.extract_and_average_button)
-
-        control_layout.addStretch() # Pushes everything below it to the bottom
-
-        # --- Reset and Quit buttons ---
-        self.reset_button = QPushButton("Reset")
-        self.reset_button.clicked.connect(self.reset)
-        self.quit_button = QPushButton("Quit")
-        self.quit_button.clicked.connect(self.quit)
-
-        control_layout.addWidget(self.reset_button)
-        control_layout.addWidget(self.quit_button)
-
-        # --- Version Label ---
-        self.version_label = QLabel("JMB-Scripts Ragtime-Sec-SAXS-v5.0")
-        self.version_label.setAlignment(Qt.AlignCenter)
-        control_layout.addWidget(self.version_label)
-
-        # --- Label for cursor coordinates ---
-        self.coord_label = QLabel("Cursor position: (x=N/A, y=N/A)")
-        self.coord_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-        control_layout.addWidget(self.coord_label)
-        
-        # --- Assemble the 3-panel layout ---
-        # addWidget(widget, stretch_factor)
-        # The 'stretch' factor controls how much space each widget takes up.
-        # [Plot 1 (3)] [Controls (1)] [Plot 2 (3)]
-        main_layout.addWidget(self.canvas4panel, stretch=3)
-        main_layout.addWidget(control_widget, stretch=1)
-        main_layout.addWidget(self.canvas2panel, stretch=3)
-
-        # --- Connect mouse motion events ---
-        # This links mouse movement over the canvas to our _on_motion_update_coords method
-        self.canvas4panel.mpl_connect('motion_notify_event', self._on_motion_update_coords)
-        self.canvas2panel.mpl_connect('motion_notify_event', self._on_motion_update_coords)
-
-    #########################################################################
-    #
-    # Core Application Logic and Slots
-    #
-    #########################################################################
-
-    def clear_4_panel_plot(self):
-        """Helper to clear all axes on the 4-panel plot."""
-        if hasattr(self, 'all_4panel_axes'):
-            for ax in self.all_4panel_axes:
-                ax.clear()
-        # The twin axis (ax_integral) must be removed separately
-        if hasattr(self, 'ax_integral') and self.ax_integral:
-            self.ax_integral.remove()
-            self.ax_integral = None
-        self.canvas4panel.draw() # Redraw the empty canvas
+    # --- Loading ---
 
     def browse_directory(self):
-        """
-        Opens a dialog for the user to select a directory and starts the file loading thread.
-        """
-        folder_path = QFileDialog.getExistingDirectory(self, "Select Directory")
-        if not folder_path: return # User cancelled
+        folder = QFileDialog.getExistingDirectory(self, "Select Directory")
+        if folder:
+            self.load_directory(folder)
 
-        self.reset() # Clear previous data
-        self.directory_path = folder_path
-        
-        self.folder_label.setText(f"Folder: {os.path.basename(folder_path)}")
-        self.file_label.setText("Loading files...")
-
-        # Disable buttons while loading to prevent errors
+    def load_directory(self, folder):
+        self.reset()
+        self.directory_path = folder
+        self.folder_label.setText(_breakable(f"Loading {os.path.basename(folder)}..."))
         self.browse_button.setEnabled(False)
-        self.manual_guinier_button.setEnabled(False)
-        self.apply_to_all_button.setEnabled(False)
-        self.extract_and_average_button.setEnabled(False)
-        self.prev_file_button.setEnabled(False)
-        self.best_file_button.setEnabled(False)
-        self.next_file_button.setEnabled(False)
-        self.goto_frame_button.setEnabled(False)
-
-        # Create and start the file loading thread
-        self.worker = FileLoadingThread(folder_path)
-        self.worker.loading_finished.connect(self.finish_file_loading)
+        self.worker = FileLoadingThread(folder)
+        self.worker.loading_finished.connect(self._on_files_loaded)
         self.worker.start()
 
-    @Slot(list) # This decorator identifies this method as a "slot"
-    def finish_file_loading(self, raw_files_data):
-        """
-        Slot called when FileLoadingThread emits its 'loading_finished' signal.
-        The 'raw_files_data' argument is the list emitted by the thread.
-        """
-        self.browse_button.setEnabled(True) # Re-enable browse button
-        
-        if not raw_files_data:
-            self.file_label.setText("No valid files found.")
+    def _on_files_loaded(self, files):
+        self.browse_button.setEnabled(True)
+        if not self.directory_path:   # Reset was clicked while loading
+            return
+        if not files:
+            self.reset()
             QMessageBox.warning(self, "No Data", "No valid .dat files could be read.")
             return
-        
-        self.raw_files_data = raw_files_data
-        print(f"✅ Successfully loaded {len(self.raw_files_data)} raw files.")
-        
-        # --- Automatic q-unit detection and conversion ---
-        # Look at the q-values of the first file
-        first_file_q = self.raw_files_data[0][1][:, 0]
-        # Heuristic: If the max q value is > 2.0, it's likely in nm⁻¹ (since 0.5-1.0 Å⁻¹ is a common max)
-        needs_conversion = np.max(first_file_q) > 2.0
-        
-        if needs_conversion:
-             QMessageBox.information(self, "Unit Detection", "q-values appear to be in nm⁻¹. They will be converted to Å⁻¹.")
-             print("ℹ️ Detected q-units as nm⁻¹. Converting to Å⁻¹.")
-        
-        self.files_data = [] # This will hold the processed data
-        for filename, raw_data in self.raw_files_data:
-            processed_data = raw_data.copy()
-            if needs_conversion:
-                # 1 nm⁻¹ = 0.1 Å⁻¹
-                processed_data[:, 0] *= 0.1 # Convert q-column from nm⁻¹ to Å⁻¹
-            self.files_data.append((filename, processed_data))
 
-        print("Data processed. Running analysis...")
-        
-        # Enable all analysis buttons now that data is loaded
-        self.manual_guinier_button.setEnabled(True)
-        self.apply_to_all_button.setEnabled(True)
-        self.extract_and_average_button.setEnabled(True)
-        self.prev_file_button.setEnabled(True)
-        self.best_file_button.setEnabled(True)
-        self.next_file_button.setEnabled(True)
-        self.goto_frame_button.setEnabled(True)
-        
-        # --- Start the automatic analysis pipeline ---
-        self.find_best_file()
+        numbers = [parse_frame_number(name) for name, _ in files]
+        if None in numbers or len(set(numbers)) < len(numbers):
+            numbers = list(range(1, len(files) + 1))
+        order = np.argsort(numbers)
+        self.raw_files = [files[k] for k in order]
+        self.frames = np.array(numbers)[order]
+        self.folder_label.setText(_breakable(
+            f"{os.path.basename(self.directory_path)}: {len(files)} frames "
+            f"({self.frames[0]}–{self.frames[-1]})"))
+        self._convert_and_analyse()
 
-        if self.best_file:
-            self.auto_guinier_analysis() # 1. Find best Guinier range
-            self.apply_to_all()          # 2. Apply it to all files
-            
-    def find_best_file(self):
-        """
-        Identifies the best scattering profile from the loaded data
-        by finding the file with the highest total integral (v5.0 method).
-        """
-        best_integral = -np.inf  # Changed from best_intensity
-        best_file_info = None
-        best_idx = -1
+    def _on_unit_changed(self):
+        if self.raw_files:
+            self._convert_and_analyse()
 
-        for i, (filename, data) in enumerate(self.files_data):
-            q, I = data[:, 0], data[:, 1]
-            
-            try:
-                # Use Simpson's rule for integration, just like in SubMe
-                file_integral = integrate.simpson(I, x=q)
-            except Exception as e:
-                # This might fail if q is not sorted, but it should be.
-                print(f"Warning: Could not calculate integral for {filename}: {e}")
-                continue
+    def _convert_and_analyse(self):
+        """Puts q in A^-1 according to the chosen unit, then runs the automatic analysis."""
+        choice = self.unit_combo.currentText()
+        self.files_data, n_converted = [], 0
+        for name, raw in self.raw_files:
+            data = raw.copy()
+            if choice == UNIT_NM or (choice == UNIT_AUTO and is_nm(raw[:, 0])):
+                data[:, 0] /= 10.0
+                n_converted += 1
+            self.files_data.append((name, data))
+        qmax = self.files_data[0][1][-1, 0]
+        origin = "from nm⁻¹" if n_converted else "not converted"
+        if 0 < n_converted < len(self.files_data):
+            origin = f"{n_converted} files from nm⁻¹"
+        self.unit_label.setText(f"qmax = {qmax:.3f} Å⁻¹ ({origin})")
 
+        integrals = [simpson(d[:, 1], x=d[:, 0]) for _, d in self.files_data]
+        self.best_index = int(np.argmax(integrals))
+        if self._auto_guinier():
+            self.run_ragtime()
 
-            if file_integral > best_integral: # Compare integral instead of intensity
-                best_integral = file_integral
-                best_file_info = (filename, data)
-                best_idx = i
+    # --- Analysis of one frame ---
 
-        if best_file_info:
-            self.best_file, self.data = best_file_info
-            self.best_file_index = best_idx
-            self.current_file_index = best_idx
-            # Updated label to reflect the new method
-            self.file_label.setText(f"Best file (max integral): {self.best_file}")
-            print(f"🏆 Best file selected (max integral): {self.best_file} at index {self.best_file_index}")
-            self.prev_file_button.setEnabled(self.current_file_index > 0)
-            self.next_file_button.setEnabled(self.current_file_index < len(self.files_data) - 1)
-        else:
-            self.file_label.setText("Could not find best file.")
+    def _analyse(self, index, imin, imax):
+        """Guinier + MW of one frame. Raises ValueError if the fit is not possible."""
+        _, data = self.files_data[index]
+        q, i, err = data.T
+        fit = guinier_fit(q, i, err, imin, imax)
+        return dict(q=q, i=i, err=err, fit=fit, q_limit=self.q_limit,
+                    mw=mw_from_vc(q, i, fit.i0, fit.rg, self.q_limit))
 
-    def auto_guinier_analysis(self):
-        """
-        Performs an automated Guinier analysis on the 'best_file'.
-        It searches for the optimal q-range by testing many different
-        start points and window sizes.
-        """
-        if self.data is None: return
-        q, I, E = self.data[:, 0], self.data[:, 1], self.data[:, 2] 
-        
-        # Guinier fit requires I > 0 for ln(I)
-        positive_mask = I > 0
-        if not np.any(positive_mask): return
-        q_safe, I_safe = q[positive_mask], I[positive_mask]
-        
-        # --- MATH: Guinier Linearization ---
-        # I(q) = I(0) * exp(-((q*Rg)^2)/3)
-        # ln(I(q)) = ln(I(0)) - (Rg^2 / 3) * q^2
-        # This is a linear equation y = c + m*x
-        # y = ln(I(q))
-        # c = ln(I(0))  (intercept)
-        # m = -Rg^2 / 3  (slope)
-        # x = q^2
-        q_squared_safe, ln_I_safe = q_safe**2, np.log(I_safe)
-
-        best_score, best_qmin_idx, best_qmax_idx, best_rg, best_i0 = -np.inf, 0, 0, 0, 0
-
-        # --- Search parameters ---
-        max_start_idx = min(40, len(q_squared_safe) - 2) # Only start fit in the first 40 points
-        min_window_size = 5  # Need at least 5 points for a reliable fit
-        max_window_size = min(160, len(q_squared_safe))
-
-        # Brute-force search loop
-        for window_size in range(min_window_size, max_window_size + 1):
-            for start_idx in range(0, max_start_idx + 1):
-                end_idx = start_idx + window_size
-                if end_idx > len(q_squared_safe): continue
-
-                q_sq_fit, ln_I_fit = q_squared_safe[start_idx:end_idx], ln_I_safe[start_idx:end_idx]
-                if len(q_sq_fit) < 2: continue
-
-                # Perform the linear regression
-                slope, intercept, r_value, _, _ = linregress(q_sq_fit, ln_I_fit)
-
-                # --- Fit Validation ---
-                if slope >= 0: continue # Slope must be negative
-                
-                # --- MATH: Calculate Rg and I(0) from slope and intercept ---
-                # m = -Rg^2 / 3  => Rg^2 = -3*m => Rg = sqrt(-3 * slope)
-                # c = ln(I(0))   => I(0) = exp(intercept)
-                rg, i0 = np.sqrt(-3 * slope), np.exp(intercept)
-                
-                if not (0 < rg < 1000 and i0 > 0): continue # Sanity check
-
-                # --- MATH: Check Guinier Condition (q_max * Rg) ---
-                # The Guinier approximation is only valid for q*Rg < ~1.3-1.5
-                qmin_rg, qmax_rg = q_safe[start_idx] * rg, q_safe[end_idx - 1] * rg
-                if not (0.8 <= qmax_rg <= 1.5 and qmin_rg <= 0.8): continue
-
-                # --- Scoring Function ---
-                # This score prioritizes high linearity (r_value^8)
-                # and a qmax*Rg value close to the ideal 1.3.
-                score = (r_value**8) + (1 - abs(qmax_rg - 1.3))
-                if score > best_score:
-                    best_score, best_qmin_idx, best_qmax_idx, best_rg, best_i0 = score, start_idx, end_idx - 1, rg, i0
-
-        if best_score > -np.inf:
-            # Convert indices from the 'safe' (I>0) array back to the original data array
-            original_q_min_idx = np.where(q == q_safe[best_qmin_idx])[0][0]
-            original_q_max_idx = np.where(q == q_safe[best_qmax_idx])[0][0]
-
-            # Set the GUI text boxes to the best-fit range
-            self.qmin_entry.setText(str(original_q_min_idx))
-            self.qmax_entry.setText(str(original_q_max_idx))
-
-            # Calculate MW for this best fit
-            self.MW = self.estimate_molecular_weight(q, I, best_i0, best_rg)
-            
-            # Store these values as the reference for the 2-panel plot
-            self.reference_rg = best_rg
-            self.reference_mw = self.MW
-            self.reference_i0 = best_i0
-            
-            # Generate the plots and update labels
-            self.generate_4_panel_plot(q, I, E, original_q_min_idx, original_q_max_idx, best_rg, best_i0, self.MW)
-            self.update_results(best_rg, best_i0, self.MW, q[original_q_min_idx] * best_rg, q[original_q_max_idx] * best_rg)
-            self._update_2panel_marker()
-        else:
-            QMessageBox.warning(self, "Estimation Failed", "Could not determine a valid Guinier region.")
-
-    def manual_guinier_analysis(self):
-        """
-        Performs Guinier analysis on the 'best file' using the user-specified q-range.
-        This updates the 'reference' values and then re-runs the Ragtime analysis.
-        """
-        if self.best_file_index is None or not self.files_data:
-            QMessageBox.critical(self, "Error", "No 'best file' has been determined. Load data first.")
-            return
-        
+    def _typed_range(self):
+        """Guinier range typed by the user, or None (with a message) if it is not valid."""
         try:
-            # Get q-range indices from the GUI text boxes
-            qmin_idx, qmax_idx = int(self.qmin_entry.text()), int(self.qmax_entry.text())
-            
-            # Get data for the "best" file
-            _ , best_file_data = self.files_data[self.best_file_index]
-            q, I, E = best_file_data[:, 0], best_file_data[:, 1], best_file_data[:, 2]
-
-            if not (0 <= qmin_idx < qmax_idx < len(q)):
-                QMessageBox.critical(self, "Error", "qmin/qmax range is out of bounds for the best file.")
-                return
-
-            # --- Perform Guinier fit on the specified range ---
-            I_slice = I[qmin_idx:qmax_idx+1]
-            valid_mask = I_slice > 0
-            if np.count_nonzero(valid_mask) < 2:
-                QMessageBox.warning(self, "Analysis Error", "Not enough valid data points (I > 0) in selected range for the best file.")
-                return
-
-            # --- MATH: Same linearization as auto_guinier_analysis ---
-            q_squared_fit = q[qmin_idx:qmax_idx+1][valid_mask]**2
-            ln_I_fit = np.log(I_slice[valid_mask])
-            slope, intercept, _, _, _ = linregress(q_squared_fit, ln_I_fit)
-
-            if slope >= 0:
-                QMessageBox.warning(self, "Analysis Failed", "Guinier fit failed: slope is not negative.")
-                return
-
-            # --- MATH: Calculate Rg and I(0) ---
-            best_i0 = np.exp(intercept)
-            best_rg = np.sqrt(-3 * slope)
-
-            self.MW = self.estimate_molecular_weight(q, I, best_i0, best_rg)
-            
-            # --- Update Reference Values ---
-            # The manual fit on the best file now becomes the new reference
-            self.reference_rg = best_rg
-            self.reference_mw = self.MW
-            self.reference_i0 = best_i0
-            
-            # Reset view to the best file
-            self.current_file_index = self.best_file_index
-            self.file_label.setText(f"Best file: {self.best_file}")
-            self.prev_file_button.setEnabled(self.current_file_index > 0)
-            self.next_file_button.setEnabled(self.current_file_index < len(self.files_data) - 1)
-            
-            # Update plots and labels
-            self.generate_4_panel_plot(q, I, E, qmin_idx, qmax_idx, best_rg, best_i0, self.MW)
-            self.update_results(best_rg, best_i0, self.MW, q[qmin_idx] * best_rg, q[qmax_idx] * best_rg)
-            
-            # --- Re-run Ragtime ---
-            # This applies the *new* manual q-range to all files
-            self.apply_to_all(q_range_manual=(qmin_idx, qmax_idx))
-            self._update_2panel_marker()
+            return int(self.qmin_entry.text()), int(self.qmax_entry.text())
         except ValueError:
-            QMessageBox.critical(self, "Error", "Invalid qmin/qmax indices. Please enter integers.")
-            
-    def show_prev_file(self):
-        """Navigates to the previous file in the list."""
-        if self.current_file_index is not None and self.current_file_index > 0:
-            # Calls the helper function to do the analysis and plotting
-            self._display_and_analyze_file_at_index(self.current_file_index - 1)
+            QMessageBox.warning(self, "Guinier range", "qmin and qmax must be integers.")
+            return None
 
-    def show_next_file(self):
-        """Navigates to the next file in the list."""
-        if self.current_file_index is not None and self.current_file_index < len(self.files_data) - 1:
-            self._display_and_analyze_file_at_index(self.current_file_index + 1)
+    def _auto_guinier(self):
+        """Automatic Guinier range on the best frame, which becomes the reference."""
+        data = self.files_data[self.best_index][1]
+        region = find_guinier_region(data[:, 0], data[:, 1], qmax_rg_range=(0.8, 1.5))
+        if region is None:
+            self.current_index = self.best_index
+            self._set_result(None, "No Guinier region found: type qmin and qmax")
+            QMessageBox.warning(
+                self, "Estimation Failed",
+                "No valid Guinier region was found on the best frame.\n"
+                "Check the q unit, or type qmin and qmax then click Update Ragtime.")
+            return False
+        self.qmin_entry.setText(str(region[0]))
+        self.qmax_entry.setText(str(region[1]))
+        return self._analyse_best(region[:2])
 
-    def show_best_file(self):
-        """Resets the view and analysis to the original best file."""
-        if self.best_file_index is not None:
-            # Re-run auto_guinier_analysis to restore the original auto-fit q-range
-            _ , self.data = self.files_data[self.best_file_index]
-            self.auto_guinier_analysis()
-
-    def show_specific_frame(self):
-        """Displays and analyzes a specific frame number from the input box."""
-        if not self.files_data:
-            QMessageBox.warning(self, "No Data", "No files are loaded.")
-            return
+    def _analyse_best(self, guinier_range):
         try:
-            # User enters 1-based frame number, list is 0-indexed
-            frame_num = int(self.frame_num_entry.text())
-            index = frame_num - 1 # Convert to 0-based index
-            
-            if not (0 <= index < len(self.files_data)):
-                QMessageBox.warning(self, "Invalid Frame", f"Please enter a frame number between 1 and {len(self.files_data)}.")
-                return
-            
-            self._display_and_analyze_file_at_index(index)
+            self.reference = guinier_fit(*self.files_data[self.best_index][1].T, *guinier_range)
+        except ValueError as e:
+            QMessageBox.warning(self, "Guinier", str(e))
+            return False
+        self._update_limit()
+        self.current_index = self.best_index
+        self._set_result(self._analyse(self.best_index, *guinier_range))
+        return True
 
-        except ValueError:
-            QMessageBox.critical(self, "Error", "Invalid frame number. Please enter an integer.")
+    # --- Upper limit of the Vc integral ---
 
-    def _display_and_analyze_file_at_index(self, index):
-        """
-        Helper function: Analyzes a file at a specific index using the
-        q-range *currently in the GUI* and updates the 4-panel plot.
-        """
-        if not self.files_data or not (0 <= index < len(self.files_data)):
-            return
+    def _on_limit_chosen(self):
+        manual = self.limit_combo.currentText() == LIMIT_MANUAL
+        self.limit_entry.setEnabled(manual)
+        if manual:                    # starts from the limit used until now
+            self.limit_entry.setFocus()
+            self.limit_entry.selectAll()
+        self._on_limit_changed()
 
-        self.current_file_index = index
-        current_filename, current_data = self.files_data[index]
-        self.file_label.setText(f"Displaying: {current_filename}")
-
-        try:
-            # Get the q-range from the GUI
-            qmin_idx = int(self.qmin_entry.text())
-            qmax_idx = int(self.qmax_entry.text())
-        except ValueError:
-            QMessageBox.critical(self, "Error", "Invalid qmin/qmax indices. Cannot navigate files.")
-            return
-
-        q, I, E = current_data[:, 0], current_data[:, 1], current_data[:, 2]
-
-        # Check if the q-range is valid *for this specific file*
-        if not (0 <= qmin_idx < qmax_idx < len(q)):
-            self.clear_4_panel_plot() 
-            self.mw_label.setText(f"MW: q-range out of bounds for {current_filename}")
-            return
-
-        # --- Perform Guinier fit (same logic as manual_guinier_analysis) ---
-        I_slice = I[qmin_idx:qmax_idx+1]
-        valid_mask = I_slice > 0
-        if np.count_nonzero(valid_mask) < 2:
-            self.clear_4_panel_plot() 
-            self.update_results(np.nan, np.nan, np.nan, np.nan, np.nan)
-            self.mw_label.setText(f"MW: Not enough valid points for {current_filename}")
-            return
-
-        q_squared_fit = q[qmin_idx:qmax_idx+1][valid_mask]**2
-        ln_I_fit = np.log(I_slice[valid_mask])
-        slope, intercept, _, _, _ = linregress(q_squared_fit, ln_I_fit)
-
-        if slope >= 0:
-            self.clear_4_panel_plot() 
-            self.update_results(np.nan, np.nan, np.nan, np.nan, np.nan)
-            self.mw_label.setText(f"MW: Guinier fit failed for {current_filename}")
-            return
-
-        # Calculate results for *this* frame
-        i0 = np.exp(intercept)
-        rg = np.sqrt(-3 * slope)
-        self.MW = self.estimate_molecular_weight(q, I, i0, rg)
-
-        # Update the 4-panel plot and labels
-        self.generate_4_panel_plot(q, I, E, qmin_idx, qmax_idx, rg, i0, self.MW)
-        self.update_results(rg, i0, self.MW, q[qmin_idx] * rg, q[qmax_idx] * rg)
-
-        # Update navigation button states
-        self.prev_file_button.setEnabled(self.current_file_index > 0)
-        self.next_file_button.setEnabled(self.current_file_index < len(self.files_data) - 1)
-        self._update_2panel_marker()
-
-    def _update_2panel_marker(self):
-        """
-        Updates the vertical line on the 2-panel (Ragtime) plot
-        to show the currently selected frame.
-        """
-        if self.v_lines_2panel:
-            for line in self.v_lines_2panel:
-                try:
-                    line.remove()
-                except (ValueError, AttributeError):
-                    pass # Line was already gone
-        self.v_lines_2panel = [] # Reset the list
-
-        if self.current_file_index is None:
-            return 
-
-        current_frame_num = self.current_file_index + 1
-        
-        try:
-            # --- MODIFICATION: Corrected axis indices ---
-            ax1 = self.fig2panel.axes[0]  # Top main axis
-            ax2 = self.fig2panel.axes[1]  # Bottom main axis
-            # --- END MODIFICATION ---
-        except IndexError:
-            return # Axes don't exist yet
-
-        # Get the x-limits from one of the axes
-        xmin, xmax = ax2.get_xlim()
-        
-        if not (xmin <= current_frame_num <= xmax):
-            self.canvas2panel.draw()
-            return
-
-        # --- MODIFICATION: Added zorder=10 to draw on top ---
-        line1 = ax1.axvline(current_frame_num, color="#D8B0D4D2", linestyle=':', linewidth=2, zorder=10) 
-        line2 = ax2.axvline(current_frame_num, color="#D8B0D4D2", linestyle=':', linewidth=2, zorder=10)
-        # --- END MODIFICATION ---
-        
-        self.v_lines_2panel.append(line1)
-        self.v_lines_2panel.append(line2)
-        
-        self.canvas2panel.draw()
-
-    def estimate_molecular_weight(self, q, I, best_i0, best_rg):
-        """
-        Estimates the molecular weight (MW) in Daltons (Da) using the
-        Volume of Correlation (Vc) / Porod Invariant (Q_R) method.
-        """
-        # Ensure data is sorted by q for integration
-        sort_indices = np.argsort(q)
-        q_sorted, I_sorted = q[sort_indices], I[sort_indices]
-        
-        # --- MATH: Limit integration range ---
-        # The integral is technically to infinity, but for MW estimation
-        # using this method, a cutoff of 0.3 Å⁻¹ is common.
-        q_filtered = q_sorted[q_sorted <= 0.3]
-        I_filtered = I_sorted[q_sorted <= 0.3]
-
-        if len(q_filtered) < 2: return 0 # Not enough points to integrate
-
-        # --- MATH: Calculate the integral ---
-        # Use Simpson's rule for numerical integration of integral(q*I(q) dq)
-        Intgr = integrate.simpson(I_filtered * q_filtered, x=q_filtered)
-
-        if Intgr <= 0 or best_rg <= 0 or best_i0 <= 0: return 0 # Invalid input
-
-        # --- MATH: Volume of Correlation (Vc) ---
-        # Vc = I(0) / integral(q*I(q) dq)
-        VC = best_i0 / Intgr
-        
-        # --- MATH: Porod Invariant (Q_R) ---
-        # Q_R = Vc^2 / Rg
-        QR = VC**2 / best_rg
-        
-        # --- MATH: Molecular Weight (MW) ---
-        # MW (Da) ≈ Q_R / 0.1231
-        # The 0.1231 is an empirical constant for proteins, assuming
-        # a typical protein density and contrast, with q in Å⁻¹.
-        return QR / 0.1231
-
-    def generate_4_panel_plot(self, q, I, E, qmin_idx, qmax_idx, rg, i0, MW):
-        """
-        Generates and displays the 4-panel diagnostic plot,
-        styled to match the Sexier application.
-        """
-        # --- Clear all axes ---
-        for ax in self.all_4panel_axes: 
-            ax.clear()
-        if hasattr(self, 'ax_integral') and self.ax_integral: 
-            self.ax_integral.remove()
-            self.ax_integral = None
-        
-        axA, axB, axB_res, axC, axD = self.axA, self.axB, self.axB_res, self.axC, self.axD
-        c1, c2, c3, c4, c5 = '#0D92F4','#77CDFF','#F95454','#C62E2E','#F3F3E0'
-
-        # --- Plot 1: Form Factor (Top-Left) ---
-        # Standard log(I) vs. q plot
-        axA.plot(q, I, c=c1)
-        axA.set_yscale('log')
-        axA.set_xscale('linear')
-        axA.grid(True)
-        plot_title = os.path.basename(self.directory_path) if self.directory_path else "SAXS"
-        axA.set_title(f'{plot_title} Form Factor', fontsize='small')
-        axA.set_xlabel('q (Å⁻¹)')
-        axA.set_ylabel('log(I(q))')
-        axA.ticklabel_format(style='sci', axis='x', scilimits=(0,0))
-
-        # --- Data prep for Guinier & Residuals ---
-        q_range_full, I_range_full, E_range_full = q[qmin_idx:qmax_idx+1], I[qmin_idx:qmax_idx+1], E[qmin_idx:qmax_idx+1]
-        valid_mask = I_range_full > 0
-        q_range_safe, I_range_safe, E_range_safe = q_range_full[valid_mask], I_range_full[valid_mask], E_range_full[valid_mask]
-        
-        residuals = np.array([])
-        slope, intercept = 0, 0
-        if q_range_safe.size > 1:
-            with np.errstate(invalid='ignore'): # Ignore log(0) warnings if any
-                # Re-calculate slope/intercept for plotting the fit line
-                slope, intercept = linregress(q_range_safe**2, np.log(I_range_safe))[:2]
-                
-                # --- MATH: Normalized Residuals ---
-                # Residual = (Data - Fit) / Error
-                # Data = ln(I)
-                # Fit = slope*q^2 + intercept
-                # Error on ln(I) ≈ Error_I / I
-                # We use Error_I / sqrt(I) for Poisson statistics scaling
-                residuals = (np.log(I_range_safe) - (slope*q_range_safe**2 + intercept)) / (E_range_safe / np.sqrt(I_range_safe))
-
-        # --- Plot 2: Guinier Plot (Top-Right-Top) ---
-        # This is the ln(I) vs q^2 plot
-        valid_plot_mask = I_range_full > 0
-        with np.errstate(invalid='ignore'):
-            axB.errorbar(q_range_full[valid_plot_mask]**2, np.log(I_range_full[valid_plot_mask]), 
-                         yerr=E_range_full[valid_plot_mask]/I_range_full[valid_plot_mask], # Error on ln(I) ≈ Err(I)/I
-                         fmt='o', ms=4, c=c1, label='exp.')
-        if q_range_safe.size > 1:
-            axB.plot(q_range_safe**2, slope*q_range_safe**2 + intercept, c=c4, label='Fit')
-        
-        axB.set(ylabel='ln(I(q))')
-        axB.grid(False) 
-        axB.set_title('Guinier Plot', fontsize='small')
-        axB.legend(loc='upper center')
-        
-        qmin_Rg, qmax_Rg = q[qmin_idx] * rg, q[qmax_idx] * rg
-        
-        # Add text box with fit results
-        axB.text(0.05, 0.05, f'Rg = {rg:.2f} Å\nI0 = {i0:.2e}\nq·Rg: {qmin_Rg:.2f}–{qmax_Rg:.2f}', 
-                 transform=axB.transAxes, ha='left', va='bottom', 
-                 bbox=dict(boxstyle='round', fc=c5, alpha=0.7))
-        
-        plt.setp(axB.get_xticklabels(), visible=False) # Hide x-axis labels
-        axB.ticklabel_format(style='sci', axis='y', scilimits=(0,0))
-
-        # --- Plot 3: Residuals Plot (Top-Right-Bottom) ---
-        # Shows (data-fit)/error. A good fit has residuals randomly scattered around 0.
-        if residuals.size > 0:
-            axB_res.plot(q_range_safe**2, residuals, 'o', ms=2, c=c1)
-        axB_res.axhline(0, c=c4, lw=1) # Add a line at y=0
-        axB_res.set_xlabel('q² (Å⁻²)', fontsize='small') 
-        axB_res.set_ylabel('Res/σ', fontsize='small')
-        axB_res.tick_params(axis='both', which='major', labelsize='x-small')
-        axB_res.ticklabel_format(style='sci', axis='x', scilimits=(0,0))
-        axB_res.ticklabel_format(style='sci', axis='y', scilimits=(0,0))
-        
-        axB.xaxis.get_offset_text().set_visible(False)
-        if axB_res.xaxis.get_offset_text():
-            axB_res.xaxis.get_offset_text().set_fontsize('x-small')
-
-        # --- Plot 4: Kratky Plot (Bottom-Left) ---
-        # --- MATH: Normalized Kratky ---
-        # y-axis = (q*Rg)^2 * (I(q) / I(0))
-        # x-axis = q*Rg
-        kratky_y = (q * rg)**2 * I / i0 if i0 > 0 else np.zeros_like(q)
-        axC.plot(q*rg, kratky_y, c=c3)
-        axC.grid(True)
-        axC.set(xlabel='q·Rg', ylabel='(q·Rg)²·I(q)/I(0)')
-        axC.set_title('Kratky', fontsize='small') 
-        
-        # For a globular protein, this plot should peak at x=sqrt(3) (≈1.73)
-        # with a peak height of 3/e (≈1.1)
-        y_max_kratky = np.max(kratky_y[np.isfinite(kratky_y)]) if np.any(np.isfinite(kratky_y)) else 2.0
-        axC.set_ylim(0, max(2.0, min(y_max_kratky * 1.1, 5.0))) # Auto-zoom
-        axC.axvline(np.sqrt(3), c='grey', ls='--') # Mark x=sqrt(3)
-        axC.axhline(1.1, c='grey', ls='--')        # Mark y=1.1
-        axC.ticklabel_format(style='sci', axis='both', scilimits=(0,0))
-
-        # --- Plot 5: VC Plot (Bottom-Right) ---
-        # This plot visualizes the components of the Vc calculation
-        self.ax_integral = axD.twinx() # Create a second y-axis
-        
-        # --- MATH: Vc components ---
-        # Plot 1 (blue): q*I(q)
-        # Plot 2 (red): cumulative integral(q*I(q) dq)
-        line1, = axD.plot(q, I*q, c=c1, label='q·I(q)')
-        
-        # Calculate the cumulative integral using Simpson's rule at each q-point
-        cumulative_integral = [integrate.simpson(I[:i]*q[:i], x=q[:i]) if i > 1 else 0 for i in range(1, len(q)+1)]
-        line2, = self.ax_integral.plot(q, cumulative_integral, c=c3, label='Integral')
-        
-        axD.set(xlabel='q (Å⁻¹)', ylabel='q·I(q)')
-        axD.grid(True)
-        axD.set_title('Volume of Corr.', fontsize='small') 
-        axD.tick_params(axis='y', labelcolor=c1)
-        self.ax_integral.tick_params(axis='y', labelcolor=c3)
-        
-        # Mark the q=0.3 cutoff used for the MW calculation
-        axD.axvline(0.3, c=c1, ls='--', alpha=0.8)
-        
-        self.ax_integral.legend(handles=[line1, line2], loc='upper left')
-        
-        # Add text box with the final MW result
-        axD.text(0.05, 0.05, f'MW(q<0.3): {MW:,.0f} Da', 
-                 transform=axD.transAxes, ha='left', va='bottom', 
-                 bbox=dict(boxstyle='round', fc=c5, alpha=0.7), zorder=10)
-        
-        axD.set_ylim(bottom=0)
-        self.ax_integral.set_ylim(bottom=0)
-        axD.ticklabel_format(style='sci', axis='both', scilimits=(0,0))
-        self.ax_integral.ticklabel_format(style='sci', axis='y', scilimits=(0,0))
-
-        # --- Finalize plot ---
-        self.fig4panel.tight_layout() # Adjusts plot to prevent labels overlapping
-        self.canvas4panel.draw()      # Redraw the canvas
-        
-        # Save a high-resolution copy of the plot
-        if self.output_path:
-            self.fig4panel.savefig(os.path.join(self.output_path, "Guinier_Analysis.png"))
-
-    def update_results(self, best_rg, best_i0, MW, qmin_rg, qmax_rg):
-        """
-        Updates the GUI labels in the control panel with the latest analysis results.
-        """
-        self.rg_label.setText(f"Rg: {best_rg:.2f} Å")
-        self.i0_label.setText(f"I(0): {best_i0:.2e}")
-        self.qmin_rg_label.setText(f"qmin*Rg: {qmin_rg:.2f}")
-        self.qmax_rg_label.setText(f"qmax*Rg: {qmax_rg:.2f}")
-        self.mw_label.setText(f"MW: {MW:.0f} Da")
-
-    def apply_to_all(self, q_range_manual=None):
-        """
-        Applies the *current* Guinier q-range to all loaded files.
-        This is the "Ragtime" batch analysis.
-        """
-        if not self.files_data: return
-
-        # --- Get optional frame range from GUI  ---
-        try:
-            start_frame_text = self.ragtime_start_frame_entry.text()
-            end_frame_text = self.ragtime_end_frame_entry.text()
-            
-            # Default to all frames if boxes are empty
-            start_frame = int(start_frame_text) if start_frame_text else 1
-            end_frame = int(end_frame_text) if end_frame_text else len(self.files_data)
-
-            if start_frame > end_frame:
-                QMessageBox.warning(self, "Invalid Range", "Start frame must be <= End frame for Ragtime analysis.")
-                return
-            if start_frame < 1 or end_frame > len(self.files_data):
-                QMessageBox.warning(self, "Invalid Range", f"Frame range must be between 1 and {len(self.files_data)}.")
-                return
-
-        except ValueError:
-            QMessageBox.critical(self, "Error", "Invalid frame number. Please enter integers for the Ragtime range.")
-            return
-
-        # --- Filter files to process based on range ---
-        # Frame numbers are 1-based, list indices are 0-based
-        # (start_frame - 1) is the 0-based index for the start
-        # (end_frame) is the 0-based index for the *slice end*
-        files_to_process = list(enumerate(self.files_data))[start_frame - 1 : end_frame]
-        
-        # Clear the I(0) dictionary before refilling it
-        self.file_i0_values.clear()
-
-        # --- Determine which q-range to use ---
-        qmin_idx, qmax_idx = -1, -1
-        use_manual_range = False
-        if q_range_manual:
-            # Range was passed directly (e.g., from manual_guinier_analysis)
-            qmin_idx, qmax_idx = q_range_manual
-            use_manual_range = True
+    def _update_limit(self):
+        """Sets self.q_limit from the menu, on the best frame."""
+        q, i, _ = self.files_data[self.best_index][1].T
+        choice = self.limit_combo.currentText()
+        if choice != LIMIT_MANUAL:
+            self.q_limit = mw_q_limit(choice, q, i, self.reference.i0, self.reference.rg)
         else:
             try:
-                # Get range from the GUI text boxes
-                qmin_idx = int(self.qmin_entry.text())
-                qmax_idx = int(self.qmax_entry.text())
-                use_manual_range = True
+                value = float(self.limit_entry.text().replace(',', '.'))
             except ValueError:
-                # This should not happen if auto-analysis ran, but as a fallback.
-                use_manual_range = False
+                value = self.q_limit
+            # Not absurdly low, and not beyond the data
+            self.q_limit = float(np.clip(value, 0.05, q[-1]))
+        self.limit_entry.setText(f"{self.q_limit:.3f}")
 
-        i0_values, rg_values, mw_values, file_numbers = [], [], [], []
-        
-        # --- Loop over all files in the specified range ---
-        for file_index, (file_name, data) in files_to_process:
-            q, I = data[:, 0], data[:, 1]
-            i0, rg, mw = 0.0, 0.0, 0.0 # Default to 0 if fit fails
+    def _on_limit_changed(self):
+        """Recalculates every MW. The Guinier fits, the frame shown and the selection do not change."""
+        if self.reference is None:
+            return
+        self._update_limit()
+        if self.result:
+            r = self.result
+            mw = mw_from_vc(r['q'], r['i'], r['fit'].i0, r['fit'].rg, self.q_limit)
+            self._set_result(dict(r, q_limit=self.q_limit, mw=mw))
+        if self.batch:
+            b = self.batch
+            for k in np.flatnonzero(b['rg'] > 0):
+                q, i, _ = self.files_data[b['index'][k]][1].T
+                b['mw'][k] = mw_from_vc(q, i, b['i0'][k], b['rg'][k], self.q_limit)
+            self._show_ragtime()
 
-            # Check if q-range is valid for *this* file
-            if use_manual_range and 0 <= qmin_idx < qmax_idx < len(q):
-                I_slice = I[qmin_idx:qmax_idx+1]
-                valid_mask = I_slice > 0
-                if np.count_nonzero(valid_mask) >= 2:
-                    q_squared_fit = q[qmin_idx:qmax_idx+1][valid_mask]**2
-                    ln_I_fit = np.log(I_slice[valid_mask])
-                    slope, intercept, _, _, _ = linregress(q_squared_fit, ln_I_fit)
-                    
-                    if slope < 0: # Check for valid fit
-                        # --- MATH: Calculate Rg and I(0) ---
-                        i0 = np.exp(intercept)
-                        rg = np.sqrt(-3 * slope)
-                        # --- MATH: Calculate MW ---
-                        mw = self.estimate_molecular_weight(q, I, i0, rg)
-            
-            # Store results
-            i0_values.append(i0)
-            rg_values.append(rg)
-            mw_values.append(mw)
-            file_numbers.append(file_index + 1) # Use 1-based frame number
-            
-            # Store I(0) for the averaging thread
-            self.file_i0_values[file_name] = i0
+    def update_reference(self):
+        """Applies the typed Guinier range to the best frame, then to every frame."""
+        guinier_range = self._typed_range()
+        if guinier_range and self._analyse_best(guinier_range):
+            self.run_ragtime()
 
-        if np.any(np.array(i0_values)): # Check if any fits were successful
-            self.generate_2_panel_plot(i0_values, rg_values, mw_values, file_numbers)
-            self._update_2panel_marker()
-        else:
-            QMessageBox.warning(self, "Ragtime Error", "Could not perform Guinier fit for any files in the selected range.")
+    def show_best(self):
+        """Back to the best frame, with the automatic Guinier range."""
+        self._auto_guinier()
 
-    def generate_2_panel_plot(self, i0_values, rg_values, mw_values, file_numbers):
-        """
-        Generates the 2-panel Ragtime plot (Rg/I0 vs frame, MW/I0 vs frame)
-        and saves the results to a text file.
-        """
-
-        self.fig2panel.clear()
-        self.v_lines_2panel = []
-        (ax1, ax2) = self.fig2panel.subplots(2, 1, sharex=True)
-        i0, rg, mw, fn = np.array(i0_values), np.array(rg_values), np.array(mw_values), np.array(file_numbers)
-        valid_mask_for_saving = ~np.isnan(i0) & ~np.isnan(rg) & ~np.isnan(mw)
-        colb, colr = '#0D92F4', '#C62E2E'
-
-        # --- Top Plot: I(0) and Rg vs Frame ---
-        ax1.plot(fn, i0, color=colr, label="I(0)")
-        ax1.set(ylabel="I(0)", title="Ragtime: I(0) and Rg vs Frame")
-        ax1.tick_params(axis="y", labelcolor=colr)
-        ax1b = ax1.twinx() # Create a second y-axis
-        ax1b.plot(fn, rg, color=colb, label="Rg", marker='.', linestyle='', markersize=4)
-        ax1b.set_ylabel("Rg (Å)", color=colb)
-        ax1b.tick_params(axis="y", labelcolor=colb)
-
-        # --- Bottom Plot: I(0) and Mw vs Frame ---
-        ax2.plot(fn, i0, color=colr, label="I(0)")
-        ax2.set(xlabel="Frame", ylabel="I(0)", title="Ragtime: I(0) and Mw vs Frame")
-        ax2.tick_params(axis="y", labelcolor=colr)
-        ax2b = ax2.twinx() # Create a second y-axis
-        ax2b.plot(fn, mw, color=colb, label="Mw", marker='.', linestyle='', markersize=4)
-        ax2b.set_ylabel("Mw (Da)", color=colb)
-        ax2b.tick_params(axis="y", labelcolor=colb)
-
-        # --- Add reference lines and zoom ---
-        # Draw a dashed line at the "best" file's Rg value
-        if self.reference_rg is not None and self.reference_rg > 0:
-            ax1b.axhline(y=self.reference_rg, color='grey', linestyle='--')
-            # Zoom the y-axis to be centered on the reference value
-            y_center = self.reference_rg
-            y_range = y_center * 0.4 # Zoom to +/- 20% of the reference value
-            ax1b.set_ylim(y_center - y_range / 2, y_center + y_range / 2)
-
-        # Draw a dashed line at the "best" file's MW value
-        if self.reference_mw is not None and self.reference_mw > 0:
-            ax2b.axhline(y=self.reference_mw, color='grey', linestyle='--')
-            # Zoom the y-axis
-            y_center = self.reference_mw
-            y_range = y_center * 0.4
-            ax2b.set_ylim(y_center - y_range / 2, y_center + y_range / 2)
-
-        # This locks the x-axis to the plotted range, fixing the "zoom"
-        # issue when a range is applied.
-        if fn.size > 0:
-            # Add a small padding of 1 frame to each side
-            ax2.set_xlim(np.min(fn) - 1, np.max(fn) + 1)
-        
-        self.fig2panel.tight_layout()
-        
-        # Save plot images
-        if self.output_path:
-            self.fig2panel.savefig(os.path.join(self.output_path, "Ragtime_Analysis.png"))
-            self.fig2panel.savefig(os.path.join(self.output_path, "Ragtime_Analysis.svg"))
-        self.canvas2panel.draw()
-
-        # --- Save data to text file ---
-        if self.output_path:
-            path_rg_mw = os.path.join(self.output_path, "Ragtime_Results.txt")
-            header = "Frame\tI(0)\tRg\tMW(Da)"
-            # Save the data, filtering out any rows with NaN values
-            np.savetxt(path_rg_mw, np.c_[fn[valid_mask_for_saving], i0[valid_mask_for_saving], rg[valid_mask_for_saving], mw[valid_mask_for_saving]], header=header, fmt="%.4e")
-
-    def extract_and_average_peak(self):
-        """
-        1. Copies files from a user-specified frame range into a new 'Peak-#' folder.
-        2. Starts a background thread to average the copied files.
-        """
-        if not self.directory_path:
-            QMessageBox.warning(self, "No Data", "Please select a data folder first.")
+    def show_typed_frame(self):
+        if not len(self.frames):
             return
         try:
-            start_frame = int(self.first_frame_entry.text())
-            end_frame = int(self.last_frame_entry.text())
+            found = np.flatnonzero(self.frames == int(self.frame_entry.text()))
         except ValueError:
-            QMessageBox.warning(self, "Invalid Input", "Start and End frames must be integers.")
+            found = []
+        if not len(found):
+            QMessageBox.warning(
+                self, "Frame",
+                f"Type a frame number between {self.frames[0]} and {self.frames[-1]}.")
             return
+        self.show_index(int(found[0]))
 
-        if start_frame > end_frame:
-            QMessageBox.warning(self, "Invalid Range", "Start frame must be <= End frame.")
+    def show_index(self, index):
+        if not 0 <= index < len(self.files_data):
             return
-
-        # --- Part 1: Find and match files ---
-        # This regex logic tries to find the frame number in the filename.
-        # It prioritizes numbers in {braces}, e.g., file_{123}.dat
-        pattern_priority = re.compile(r'\{(\d+)\}')
-        # Fallback: find the *last* number in the filename, e.g., file_123.dat
-        pattern_fallback = re.compile(r'(\d+)')
-        
-        matched_files = []
-        for filename, _ in self.files_data:
-            frame_num = None
-            match = pattern_priority.search(filename)
-            if match:
-                frame_num = int(match.group(1))
-            else:
-                fallback_matches = pattern_fallback.findall(filename)
-                if fallback_matches:
-                    frame_num = int(fallback_matches[-1]) # Get the last number
-            
-            # Check if the found frame number is in the user's range
-            if frame_num is not None and start_frame <= frame_num <= end_frame:
-                matched_files.append(filename)
-
-        if not matched_files:
-            QMessageBox.information(self, "No Matches", f"No files found in the frame range {start_frame}-{end_frame}.")
+        guinier_range = self._typed_range()
+        if guinier_range is None:
             return
-            
-        # --- Part 2: Create folder and copy files ---
-        parent_dir = os.path.dirname(self.directory_path) # Folder above data
-        peak_index = 1
-        while True:
-            # Find the next available "Peak-X" folder name
-            target_folder = os.path.join(parent_dir, f"Peak-{peak_index}")
-            if not os.path.exists(target_folder):
-                os.makedirs(target_folder)
-                break
-            peak_index += 1
-        self.last_peak_folder = target_folder
+        self.current_index = index
+        try:
+            self._set_result(self._analyse(index, *guinier_range))
+        except ValueError as e:
+            self._set_result(None, str(e))
 
-        # Copy all matched files to the new folder
-        for f in matched_files:
-            src = os.path.join(self.directory_path, f)
-            dst = os.path.join(target_folder, f)
-            shutil.copy2(src, dst) # copy2 preserves metadata
-        
-        print(f"Copied {len(matched_files)} files to {os.path.basename(target_folder)}")
-
-        # --- Part 3: Start averaging thread ---
-        self.extract_and_average_button.setEnabled(False) # Disable button
-        QMessageBox.information(self, "Processing", f"Copied {len(matched_files)} files.\nStarting averaging...")
-
-        # Create and start the averaging thread
-        # Pass the I(0) values so the thread can normalize the data
-        self.averaging_worker = PeakAveragingThread(self.last_peak_folder, self.file_i0_values, start_frame, end_frame)
-        self.averaging_worker.averaging_finished.connect(self.finish_peak_averaging)
-        self.averaging_worker.start()
-
-    @Slot(str)
-    def finish_peak_averaging(self, message):
-        """
-        Slot called when the PeakAveragingThread finishes.
-        Displays the completion message.
-        """
-        QMessageBox.information(self, "Processing Complete", message)
-        self.extract_and_average_button.setEnabled(True) # Re-enable button
-
-    def _on_motion_update_coords(self, event):
-        """
-        Handles the mouse motion event ('motion_notify_event') on the plots
-        to display the cursor's data coordinates.
-        """
-        if event.inaxes: # If the cursor is inside a plot's axes
-            x, y = event.xdata, event.ydata
-            if x is not None and y is not None:
-                # Update the coordinate label
-                self.coord_label.setText(f"Cursor: (x={x:.3e}, y={y:.3e})")
+    def _set_result(self, result, message=""):
+        """Shows the analysis of the current frame everywhere."""
+        self.result = result
+        self._show_labels(message)
+        self._enable_buttons(True)
+        self.outdated = set(range(len(TABS)))
+        self._draw_current_tab()
+        self._draw_frame_marker()
+        if result:
+            self.save_timer.start()
         else:
-            self.coord_label.setText("Cursor: (x=N/A, y=N/A)")
+            self.save_timer.stop()
+
+    def _show_labels(self, message=""):
+        if self.current_index is None:
+            self.file_label.setText("No data")
+        else:
+            best = " (best)" if self.current_index == self.best_index else ""
+            name = self.files_data[self.current_index][0]
+            self.file_label.setText(_breakable(f"{self.frames[self.current_index]}{best}: {name}"))
+        self.result_label.setWordWrap(bool(message))
+        if self.result:
+            fit = self.result['fit']
+            self.result_label.setText(
+                f"Rg: {fit.rg:.2f} ± {fit.rg_err:.2f} Å\n"
+                f"I(0): {fit.i0:.3e}\n"
+                f"q·Rg: {fit.qmin_rg:.2f} – {fit.qmax_rg:.2f}\n"
+                f"MW: {self.result['mw'] / 1000:.1f} kDa")
+        else:
+            self.result_label.setText(message or "Rg:\nI(0):\nq·Rg:\nMW:")
+
+    def _draw_tab(self, k):
+        _, draw, font_size = TABS[k]
+        canvas = self.canvases[k]
+        with matplotlib.rc_context({'font.size': font_size}):
+            canvas.figure.clear()
+            if self.result:
+                draw(canvas.figure, self.result)
+            canvas.draw()
+        self.outdated.discard(k)
+
+    def _draw_current_tab(self, *_):
+        k = self.tabs.currentIndex()
+        if k in self.outdated:
+            self._draw_tab(k)
+
+    def _save_overview(self):
+        self.save_timer.stop()
+        if not (self.result and self.output_path):
+            return
+        if 0 in self.outdated:
+            self._draw_tab(0)
+        self.canvases[0].figure.savefig(
+            os.path.join(self.output_path, "Guinier_Analysis.png"), dpi=200)
+
+    # --- Analysis of the series ---
+
+    def run_ragtime(self):
+        """Applies the Guinier range to every frame of the analysis range."""
+        guinier_range = self._typed_range()
+        if guinier_range is None:
+            return
+        try:
+            start = int(self.start_entry.text() or self.frames[0])
+            end = int(self.end_entry.text() or self.frames[-1])
+        except ValueError:
+            QMessageBox.warning(self, "Analysis range", "Start and End must be integers.")
+            return
+        indices = np.flatnonzero((self.frames >= start) & (self.frames <= end))
+        if not len(indices):
+            QMessageBox.warning(
+                self, "Analysis range",
+                f"No frame between {start} and {end} "
+                f"(data: {self.frames[0]}–{self.frames[-1]}).")
+            return
+
+        i0, rg, mw = np.zeros((3, len(indices)))      # 0 = no valid Guinier fit
+        for k, index in enumerate(indices):
+            try:
+                r = self._analyse(index, *guinier_range)
+            except ValueError:
+                continue
+            i0[k], rg[k], mw[k] = r['fit'].i0, r['fit'].rg, r['mw']
+        if not i0.any():
+            QMessageBox.warning(self, "Ragtime", "No Guinier fit was possible in this range.")
+            return
+        self.batch = dict(index=indices, frame=self.frames[indices], i0=i0, rg=rg, mw=mw)
+        self._show_ragtime()
+
+    def _show_ragtime(self):
+        """Draws and saves the results of the series."""
+        self._draw_ragtime()
+        self._save_ragtime()
+        # After saving: the fast-drawing mode of the selectors does not support SVG export
+        self.spans = [self._new_span(ax) for ax in self.ragtime_axes]
+        self._draw_selection()
+
+    def _draw_ragtime(self):
+        for span in self.spans:
+            span.disconnect_events()
+        self.spans, self.ragtime_axes, self.frame_markers = [], [], []
+
+        b, fig = self.batch, self.ragtime_canvas.figure
+        fig.clear()
+        with matplotlib.rc_context({'font.size': 9}):
+            axes = fig.subplots(2, 1, sharex=True)
+            rg_ref = self.reference.rg
+            q, i, _ = self.files_data[self.best_index][1].T
+            mw_ref = mw_from_vc(q, i, self.reference.i0, rg_ref, self.q_limit)
+            for ax, name, unit, values, reference in (
+                    (axes[0], 'Rg', 'Å', b['rg'], rg_ref),
+                    (axes[1], 'MW', 'kDa', b['mw'] / 1000, mw_ref / 1000)):
+                ax.plot(b['frame'], b['i0'], c=DARK_RED)
+                ax.set_title(f"I(0) and {name} vs frame")
+                ax.set_ylabel('I(0)', color=DARK_RED)
+                ax.tick_params(axis='y', labelcolor=DARK_RED)
+                twin = ax.twinx()
+                fitted = values > 0
+                twin.plot(b['frame'][fitted], values[fitted], '.', ms=4, c=BLUE)
+                twin.set_ylabel(f"{name} ({unit})", color=BLUE)
+                twin.tick_params(axis='y', labelcolor=BLUE)
+                if reference > 0:     # +/- 20 % around the best frame
+                    twin.axhline(reference, c='grey', ls='--')
+                    twin.set_ylim(0.8 * reference, 1.2 * reference)
+                self.ragtime_axes.append(twin)
+            axes[1].set_xlabel('Frame')
+            axes[1].set_xlim(b['frame'][0] - 1, b['frame'][-1] + 1)
+        self._draw_frame_marker()
+
+    def _draw_frame_marker(self):
+        """Vertical line on the frame shown on the left."""
+        for line in self.frame_markers:
+            line.remove()
+        self.frame_markers = []
+        if self.current_index is not None:
+            x = self.frames[self.current_index]
+            for ax in self.ragtime_axes:
+                low, high = ax.get_xlim()
+                if low <= x <= high:
+                    self.frame_markers.append(ax.axvline(x, c='grey', ls=':', lw=1.5))
+        self.ragtime_canvas.draw_idle()
+
+    def _save_ragtime(self):
+        if not self.output_path:
+            return
+        fig, b = self.ragtime_canvas.figure, self.batch
+        fig.savefig(os.path.join(self.output_path, "Ragtime_Analysis.png"), dpi=200)
+        fig.savefig(os.path.join(self.output_path, "Ragtime_Analysis.svg"))
+        np.savetxt(os.path.join(self.output_path, "Ragtime_Results.txt"),
+                   np.c_[b['frame'], b['i0'], b['rg'], b['mw']],
+                   header=f"Frame\tI(0)\tRg\tMW(Da;q<{self.q_limit:.3f})", fmt="%.4e")
+
+    # --- Selection of the frames to merge ---
+
+    def _new_span(self, ax):
+        span = SpanSelector(
+            ax, self._on_drag_end, 'horizontal', useblit=True, interactive=True,
+            drag_from_anywhere=True, onmove_callback=self._on_drag,
+            props=dict(facecolor='#2e9e5b', alpha=0.2),
+            handle_props=dict(color='#2e9e5b'))
+        span.set_visible(False)
+        return span
+
+    def _on_drag(self, low, high):
+        """While dragging: the frame numbers follow the mouse."""
+        inside = self.frames[(self.frames >= low) & (self.frames <= high)]
+        if len(inside):
+            self.first_entry.setText(str(inside[0]))
+            self.last_entry.setText(str(inside[-1]))
+            self._describe_selection()
+
+    def _on_drag_end(self, low, high):
+        self._on_drag(low, high)
+        self._draw_selection()        # snaps to whole frames, on both plots
+
+    def _selection(self):
+        """(first, last) from the two entries, or None."""
+        try:
+            first, last = int(self.first_entry.text()), int(self.last_entry.text())
+        except ValueError:
+            return None
+        return (first, last) if first <= last else None
+
+    def _draw_selection(self):
+        selected = self._selection()
+        for span in self.spans:
+            if selected:
+                span.extents = (selected[0] - 0.4, selected[1] + 0.4)
+            span.set_visible(selected is not None)
+        self._describe_selection()
+        self.ragtime_canvas.draw_idle()
+
+    def _describe_selection(self):
+        """Number of selected frames, with their mean Rg and MW."""
+        selected = self._selection()
+        if not selected:
+            self.selection_label.setText("Drag on a right-hand plot to select")
+            return
+        n = np.count_nonzero((self.frames >= selected[0]) & (self.frames <= selected[1]))
+        text = f"{n} frame(s)"
+        if self.batch:
+            b = self.batch
+            m = (b['frame'] >= selected[0]) & (b['frame'] <= selected[1]) & (b['rg'] > 0)
+            if m.any():
+                text += (f"\nRg {b['rg'][m].mean():.2f} ± {b['rg'][m].std():.2f} Å"
+                         f"\nMW {b['mw'][m].mean() / 1000:.1f} ± {b['mw'][m].std() / 1000:.1f} kDa")
+        self.selection_label.setText(text)
+
+    def extract_and_average(self):
+        """Copies the selected frames to a new Peak-N folder and writes their average."""
+        selected = self._selection()
+        if not selected:
+            QMessageBox.warning(self, "Frames to merge",
+                                "Select frames on a right-hand plot, or type First and Last.")
+            return
+        guinier_range = self._typed_range()
+        if guinier_range is None:
+            return
+        first, last = selected
+        indices = np.flatnonzero((self.frames >= first) & (self.frames <= last))
+
+        # Every frame is divided by its own I(0); a frame without I(0) cannot be averaged
+        curves, rejected = [], []
+        for index in indices:
+            data = self.files_data[index][1].copy()
+            try:
+                data[:, 1:] /= self._analyse(index, *guinier_range)['fit'].i0
+                curves.append(data)
+            except ValueError:
+                rejected.append(str(self.frames[index]))
+        if not curves:
+            QMessageBox.warning(self, "Frames to merge",
+                                f"No frame with a valid Guinier fit between {first} and {last}.")
+            return
+
+        try:
+            average = average_normalized(curves)
+            parent, n = os.path.dirname(self.directory_path), 1
+            while os.path.exists(os.path.join(parent, f"Peak-{n}")):
+                n += 1
+            folder = os.path.join(parent, f"Peak-{n}")
+            os.makedirs(folder)
+            for index in indices:
+                name = self.files_data[index][0]
+                shutil.copy2(os.path.join(self.directory_path, name), os.path.join(folder, name))
+            np.savetxt(os.path.join(folder, f"average-{first}-{last}.dat"), average, fmt="%.6e",
+                       header="q(A^-1)\tI(q)/I(0)\tError", comments="# ")
+        except (OSError, ValueError) as e:
+            QMessageBox.critical(self, "Extract & Average", str(e))
+            return
+
+        message = f"{len(curves)} frames averaged:\nPeak-{n}/average-{first}-{last}.dat"
+        if rejected:
+            message += f"\n\nCopied but not averaged (no valid Guinier fit): {', '.join(rejected)}"
+        QMessageBox.information(self, "Extract & Average", message)
+
+    # --- Reset and close ---
 
     def reset(self):
-        """
-        Resets the application to its initial state.
-        """
-        # Clear all data variables
-        self.directory_path = None
-        self.raw_files_data = []
-        self.files_data, self.best_file, self.data, self.MW = [], None, None, None
-        self.best_file_index = None
-        self.current_file_index = None
-        self.last_peak_folder = None
-        self.file_i0_values.clear()
-        self.reference_rg = None
-        self.reference_mw = None
-        self.reference_i0 = None
-        self.v_lines_2panel = []
+        if self.save_timer.isActive():
+            self._save_overview()
+        for span in self.spans:
+            span.disconnect_events()
+        self.spans = []
+        self._clear_data()
+        for entry in (self.qmin_entry, self.qmax_entry, self.start_entry, self.end_entry,
+                      self.first_entry, self.last_entry, self.frame_entry):
+            entry.clear()
+        if self.limit_combo.currentText() != LIMIT_MANUAL:
+            self.limit_entry.clear()
+        self.folder_label.setText("No folder selected")
+        self.unit_label.setText("")
+        self._describe_selection()
+        self._show_labels()
+        self._enable_buttons(False)
+        self.outdated = set(range(len(TABS)))
+        self._draw_current_tab()
+        self.ragtime_canvas.figure.clear()
+        self.ragtime_canvas.draw_idle()
 
-        # Clear all GUI input boxes
-        self.qmin_entry.clear(); self.qmax_entry.clear()
-        self.first_frame_entry.clear(); self.last_frame_entry.clear()
-        self.frame_num_entry.clear()
-        self.ragtime_start_frame_entry.clear()
-        self.ragtime_end_frame_entry.clear()
+    def closeEvent(self, event):
+        if self.save_timer.isActive():
+            self._save_overview()
+        super().closeEvent(event)
 
-        # Reset all labels
-        self.folder_label.setText("Selected Folder: None")
-        self.file_label.setText("No file selected")
-        self.rg_label.setText("Rg: "); self.i0_label.setText("I(0): ")
-        self.qmin_rg_label.setText("qmin*Rg: "); self.qmax_rg_label.setText("qmax*Rg: ")
-        self.mw_label.setText("MW: ")
-        self.coord_label.setText("Cursor position: (x=N/A, y=N/A)")
 
-        # Clear plots
-        self.clear_4_panel_plot() 
-        self.fig2panel.clear(); self.canvas2panel.draw()
-        
-        # Disable buttons that require data
-        self.manual_guinier_button.setEnabled(False)
-        self.apply_to_all_button.setEnabled(False)
-        self.extract_and_average_button.setEnabled(False)
-        self.prev_file_button.setEnabled(False)
-        self.best_file_button.setEnabled(False)
-        self.next_file_button.setEnabled(False)
-        self.goto_frame_button.setEnabled(False)
+def _breakable(text):
+    """Lets Qt wrap long file names after each underscore."""
+    return text.replace('_', '_​')
 
-    def quit(self):
-        """
-        Closes the application.
-        """
-        self.close()
+
+if __name__ == "__main__":
+    run_standalone(SAXSAnalysisApp)
