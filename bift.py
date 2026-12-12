@@ -1,6 +1,9 @@
 """
 bift: P(r) by Bayesian indirect Fourier transform (Hansen 2000), in pure Python + numba.
 
+Adapted from BioXTAS RAW (J. B. Hopkins and the RAW developers, GNU GPL v3):
+https://github.com/jbhopkins/bioxtasraw
+
 Moved from Sexier v7.2 without any change to the formulas. Entry points:
 - doBift(): finds the best Dmax and alpha, or the best alpha only if fixed_dmax is given
 - dmax_profile(): evidence around the best Dmax, to see how well the data define it

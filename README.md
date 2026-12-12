@@ -178,3 +178,7 @@ Acknowledgment to Jesse B. Hopkins with Raw, by making everything available it h
 
 Basically be aware it has been coded by a stupid biochemist (for this matter me), so might be some problems...
 And do whatever you want to improve it. 
+
+SAXSier is distributed under the GNU General Public License v3 (see the LICENSE file), because its BIFT code is adapted from [BioXTAS RAW](https://github.com/jbhopkins/bioxtasraw), which uses this license. If you share a modified version, it must stay under the same license, with its source code.
+
+Copyright (c) 2025-2026 JMB
