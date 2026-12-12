@@ -31,11 +31,13 @@ OUTPUT of "Save Full Report": a new folder SAXSting-NN with
 import os
 
 from saxs_common import (
-    BLUE, UNITS, set_role, run_standalone, read_dat, convert_unit, breakable,
+    BLUE, UNITS, set_role, run_standalone, read_dat, convert_unit, breakable, unique_names,
     guinier_fit, find_guinier_region, mw_from_vc, mw_q_limit, porod, vc_integral,
     average_normalized,
 )
-from saxs_plots import PlotTabs, MwLimitRow, cursor_text, log_limits
+from saxs_plots import (
+    PlotTabs, MwLimitRow, NumberItem, color_icon, curve_colors, cursor_text, log_limits,
+)
 
 import numpy as np
 import matplotlib
@@ -43,7 +45,6 @@ from matplotlib.figure import Figure
 from scipy.ndimage import median_filter
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter, QTableWidget,
@@ -60,7 +61,7 @@ class Curve:
 
     def __init__(self, path):
         self.path = path
-        self.name = os.path.basename(path)      # made unique by SAXStingApp._name_curves
+        self.name = os.path.basename(path)      # made unique by unique_names
         self.raw = read_dat(path)
         self.checked = True
         self.color = BLUE
@@ -224,18 +225,6 @@ TABS = [
 
 COLUMNS = ["File", "Rg (Å)", "I(0)", "MW Vc (kDa)", "MW Porod (kDa)", "State",
            "qmin", "qmax", "qmin·Rg", "qmax·Rg", "R²"]
-
-
-class NumberItem(QTableWidgetItem):
-    """Cell sorted by its value, not by its text."""
-
-    def __init__(self, text, value):
-        super().__init__(text)
-        self.value = value
-        self.setTextAlignment(Qt.AlignCenter)
-
-    def __lt__(self, other):
-        return bool(self.value < other.value)
 
 
 class SAXStingApp(QMainWindow):
@@ -406,27 +395,9 @@ class SAXStingApp(QMainWindow):
             QMessageBox.warning(self, "Some files could not be read", "\n".join(problems[:15]))
 
     def _name_curves(self):
-        """Names of the curves, with the folder when two files have the same name, and colours."""
-        names = [os.path.basename(c.path) for c in self.curves]
-        n = len(self.curves)
-        colors = matplotlib.colormaps['tab10'].colors if n <= 10 else matplotlib.colormaps['turbo'](
-            np.linspace(0.03, 0.97, n))
-        for k, c in enumerate(self.curves):
-            c.color = matplotlib.colors.to_hex(colors[k])
-            c.name = names[k]
-            if names.count(c.name) > 1:
-                same = [os.path.dirname(o.path) for o, name in zip(self.curves, names) if name == c.name]
-                c.name = os.path.join(self._distinct_folder(os.path.dirname(c.path), same), c.name)
-
-    @staticmethod
-    def _distinct_folder(folder, folders):
-        """Shortest end of this folder that is different from the other ones."""
-        parts = folder.split(os.sep)
-        for k in range(1, len(parts) + 1):
-            end = parts[-k:]
-            if sum(f.split(os.sep)[-k:] == end for f in folders) == 1:
-                return os.sep.join(end)
-        return folder
+        names = unique_names([c.path for c in self.curves])
+        for c, name, color in zip(self.curves, names, curve_colors(len(self.curves))):
+            c.name, c.color = name, color
 
     def _on_unit_changed(self):
         for c in self.curves:
@@ -523,11 +494,7 @@ class SAXStingApp(QMainWindow):
         self.table.setRowCount(len(self.curves))
         for row, c in enumerate(self.curves):
             item = QTableWidgetItem(c.name)
-            swatch = QPixmap(12, 12)
-            swatch.fill(QColor(c.color))
-            icon = QIcon(swatch)
-            icon.addPixmap(swatch, QIcon.Selected)      # same colour when the row is selected
-            item.setIcon(icon)
+            item.setIcon(color_icon(c.color))
             item.setData(Qt.UserRole, c)
             item.setToolTip(c.path)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)

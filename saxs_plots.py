@@ -3,6 +3,7 @@ saxs_plots: plots and widgets shared by the tools that analyse one profile (Ragt
 
 - PlotTabs   : tabs with the overview and each plot in large size
 - MwLimitRow : menu for the upper limit of the Vc integral
+- NumberItem, color_icon, curve_colors : for the tables of SAXSting and SAXSpectations
 
 The analysis of a profile is a dictionary:
     q, i, err : the data (q in A^-1)
@@ -22,9 +23,11 @@ import matplotlib
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QTabWidget, QWidget,
+    QComboBox, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QTableWidgetItem, QTabWidget,
+    QWidget,
 )
 
 NOTE_BOX = dict(boxstyle='round', fc=NOTE_BG, alpha=0.7)
@@ -243,3 +246,33 @@ class MwLimitRow(QWidget):
         """Forgets the last profile; a manual limit is kept."""
         if not self.is_manual():
             self.entry.clear()
+
+
+class NumberItem(QTableWidgetItem):
+    """Cell sorted by its value, not by its text."""
+
+    def __init__(self, text, value):
+        super().__init__(text)
+        self.value = value
+        self.setTextAlignment(Qt.AlignCenter)
+
+    def __lt__(self, other):
+        return bool(self.value < other.value)
+
+
+def color_icon(color):
+    """Small square with the colour of a curve."""
+    pixmap = QPixmap(12, 12)
+    pixmap.fill(QColor(color))
+    icon = QIcon(pixmap)
+    icon.addPixmap(pixmap, QIcon.Selected)      # same colour when the row is selected
+    return icon
+
+
+def curve_colors(n):
+    """n different colours."""
+    if n <= 10:
+        colors = matplotlib.colormaps['tab10'].colors[:n]
+    else:
+        colors = matplotlib.colormaps['turbo'](np.linspace(0.03, 0.97, n))
+    return [matplotlib.colors.to_hex(c) for c in colors]

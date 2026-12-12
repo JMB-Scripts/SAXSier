@@ -211,6 +211,19 @@ class FileLoadingThread(QThread):
         self.loading_finished.emit(files)
 
 
+def unique_names(paths):
+    """Names of the files, with the end of the folder when several files have the same name."""
+    names = [os.path.basename(p) for p in paths]
+    result = []
+    for path, name in zip(paths, names):
+        same = [p.split(os.sep) for p, other in zip(paths, names) if other == name]
+        parts, k = path.split(os.sep), 1
+        while k < len(parts) and sum(p[-k:] == parts[-k:] for p in same) > 1:
+            k += 1
+        result.append(os.sep.join(parts[-k:]))
+    return result
+
+
 def breakable(text):
     """Lets Qt wrap long file names after each underscore."""
     return text.replace('_', '_\u200b')

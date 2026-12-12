@@ -66,7 +66,7 @@ TOOLS = [
      "Buffer subtraction for SEC-SAXS, with an averaged region or a linear baseline.",
      SubMeApp),
     ("SAXSpectations",
-     "Normalised residuals of .fit files: calculate, save and plot (drag and drop).",
+     "Fits of models to the data (.fit, .fir): normalised residuals, chi² and comparison.",
      SAXSpectationApp),
 ]
 
