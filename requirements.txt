@@ -1,0 +1,6 @@
+# Packages needed to run SAXSier:   pip install -r requirements.txt
+numpy==2.2.6
+scipy==1.15.2
+matplotlib==3.10.8
+numba==0.62.1
+PySide6-Essentials==6.9.3

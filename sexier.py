@@ -41,6 +41,7 @@ from saxs_common import (
 )
 from saxs_plots import PlotTabs, MwLimitRow, new_canvas, cursor_text, log_limits
 from saxs_atsas import AtsasError, find_atsas, run_gnom
+import bift
 from bift import doBift, dmax_profile
 
 import numpy as np
@@ -97,6 +98,9 @@ class BiftThread(PrThread):
             self.progress.emit(update['status'])
 
     def calculate(self):
+        if not bift.is_prepared():
+            self.progress.emit("BIFT: first run, preparing...")
+            bift.prepare()
         # The evidence curve is needed even if Dmax is imposed, to compare it with the best one
         if self.dmax is None or self.profile is None:
             result = self.bift()

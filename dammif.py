@@ -43,7 +43,7 @@ from itertools import count
 
 from saxs_common import BLUE, DARK_RED, set_role, run_standalone, breakable, UNIT_AUTO
 from saxs_plots import PlotTabs, NumberItem, color_icon, cursor_text, curve_colors, log_limits
-from saxs_atsas import AtsasError, find_atsas, read_gnom
+from saxs_atsas import AtsasError, external_env, find_atsas, read_gnom
 from SAXSpectation import FitFile
 
 import numpy as np
@@ -1019,8 +1019,9 @@ class DammifApp(QMainWindow):
         try:
             with open(path, 'w', encoding='utf-8') as f:
                 f.write(viewer_script(viewer, self._shown()))
-            subprocess.Popen([self.viewers[viewer], path], cwd=self.folder, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            subprocess.Popen([self.viewers[viewer], path], cwd=self.folder, env=external_env(),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
         except (OSError, ValueError) as e:
             QMessageBox.critical(self, viewer, str(e))
 

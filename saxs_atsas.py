@@ -26,6 +26,21 @@ class AtsasError(Exception):
     pass
 
 
+def external_env():
+    """Environment for the other programs (ATSAS, PyMOL, ChimeraX), without the settings of SAXSier."""
+    env = dict(os.environ)
+    env.pop('MPLCONFIGDIR', None)
+    if getattr(sys, 'frozen', False):
+        # A PyInstaller application points to its own libraries. Another program must not load them.
+        for name in ('QT_PLUGIN_PATH', 'QML2_IMPORT_PATH'):
+            env.pop(name, None)
+        if 'LD_LIBRARY_PATH' in env:                                              # Linux
+            env['LD_LIBRARY_PATH'] = env.get('LD_LIBRARY_PATH_ORIG', '')
+        folders = env.get('PATH', '').split(os.pathsep)                           # Windows
+        env['PATH'] = os.pathsep.join(f for f in folders if f != sys._MEIPASS)
+    return env
+
+
 class Atsas:
     """One installed version of ATSAS."""
 
@@ -34,13 +49,10 @@ class Atsas:
         self.version = ""
 
     def popen(self, program, *args, cwd=None):
-        env = dict(os.environ)
+        env = external_env()
         root = os.path.dirname(self.bin_dir)
         if root != "/usr":
             env['ATSAS'] = root    # the licence is searched there
-        # A PyInstaller application replaces this variable by its own libraries (Linux)
-        if getattr(sys, 'frozen', False) and 'LD_LIBRARY_PATH' in env:
-            env['LD_LIBRARY_PATH'] = env.get('LD_LIBRARY_PATH_ORIG', '')
         return subprocess.Popen(
             [os.path.join(self.bin_dir, program), *map(str, args)], cwd=cwd, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

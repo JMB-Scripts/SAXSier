@@ -1,38 +1,44 @@
-import sys
+import filecmp
 import os
-import platform
+import shutil
+import sys
 
-# --- FIX: Persist Matplotlib Cache ---
-# This function sets the Matplotlib cache directory.
+# --- Matplotlib font cache ---
 def set_mpl_cache_dir():
-    # 1. Check if running as a PyInstaller bundle
-    if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
-        # Look for the cache we bundled in Step 2
-        bundled_cache = os.path.join(sys._MEIPASS, 'pkg_mpl_cache')
-        if os.path.exists(bundled_cache):
-            # Use the internal cache (Fast, no rebuilding)
-            os.environ['MPLCONFIGDIR'] = bundled_cache
-            return
+    """Gives matplotlib a writable folder that already contains its list of fonts.
 
-    # 2. Fallback for Development Mode (local machine)
-    # If we are running straight python, use the user's folder
-    app_name = "SAXSier"
+    If the folder is not writable, matplotlib scans all the fonts again at each start (about 20 s).
+    """
     home = os.path.expanduser("~")
-    
     if sys.platform.startswith('win'):
-        base_dir = os.getenv('APPDATA') or os.path.join(home, 'AppData', 'Roaming')
+        base_dir = os.getenv('LOCALAPPDATA') or os.path.join(home, 'AppData', 'Local')
     elif sys.platform == 'darwin':
         base_dir = os.path.join(home, 'Library', 'Application Support')
     else:
         base_dir = os.path.join(home, '.config')
 
-    mpl_cache_dir = os.path.join(base_dir, app_name, 'mpl_cache')
-    
+    # The application has its own list, limited to the fonts of matplotlib (see SAXSier.spec)
+    bundled = os.path.join(getattr(sys, '_MEIPASS', ''), 'mpl_cache')
+    frozen = getattr(sys, 'frozen', False) and os.path.isdir(bundled)
+    cache_dir = os.path.join(base_dir, 'SAXSier', 'mpl_cache_app' if frozen else 'mpl_cache')
+
     try:
-        os.makedirs(mpl_cache_dir, exist_ok=True)
-        os.environ['MPLCONFIGDIR'] = mpl_cache_dir
-    except Exception as e:
+        os.makedirs(cache_dir, exist_ok=True)
+        if frozen:
+            for name in os.listdir(bundled):
+                target = os.path.join(cache_dir, name)
+                if not same_content(os.path.join(bundled, name), target):
+                    shutil.copyfile(os.path.join(bundled, name), target)
+        os.environ['MPLCONFIGDIR'] = cache_dir
+    except OSError as e:
         print(f"Warning: Could not set custom Matplotlib cache: {e}")
+        if frozen:
+            os.environ['MPLCONFIGDIR'] = bundled
+
+
+def same_content(source, target):
+    """True if target exists and has the same content as source."""
+    return os.path.exists(target) and filecmp.cmp(source, target, shallow=False)
 
 # Run this BEFORE imports
 set_mpl_cache_dir()

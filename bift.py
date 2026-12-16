@@ -7,6 +7,8 @@ https://github.com/jbhopkins/bioxtasraw
 Moved from Sexier v7.2 without any change to the formulas. Entry points:
 - doBift(): finds the best Dmax and alpha, or the best alpha only if fixed_dmax is given
 - dmax_profile(): evidence around the best Dmax, to see how well the data define it
+- is_prepared() and prepare(): numba compiles the calculation at its first use (about 10 s,
+  once, then kept in its cache)
 Set abort_check (a threading.Event) to stop a running calculation.
 """
 import os
@@ -107,6 +109,22 @@ def getEvidence(params, q, i, err, N):
     if evidence <= 0 and dotsp < xprec: evidence *= 30
     elif dotsp < xprec: evidence /= 30.
     return evidence, c, f, r
+
+
+def is_prepared():
+    """True if the compiled functions are already loaded in this session."""
+    return bool(getEvidence.signatures) and bool(makePriorDistribution.signatures)
+
+
+def prepare():
+    """Compiles the functions, or loads them from the cache, with the types used by doBift."""
+    q = np.linspace(0.01, 0.3, 30)
+    i = np.exp(-(q * 20.0)**2 / 3)
+    err = 0.01 * i + 1e-4
+    getEvidence((10.0, 50.0), q, i, err, 20)            # called directly
+    getEvidence(np.array([10.0, 50.0]), q, i, err, 20)  # called by scipy.optimize
+    makePriorDistribution(i[0], 20, 50.0, 'sphere')
+
 
 def getEvidenceOptimize(params, q, i, err, N, abort_check):
     if abort_check.is_set(): raise BiftAborted()
