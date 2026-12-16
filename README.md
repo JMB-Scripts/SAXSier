@@ -9,7 +9,7 @@ The idea is to get a maximum of information through various plots (Guinier, Norm
 All plots are automatically saved as image and txt files in a dedicated folder. This (at least for me) helps to keep an insightful trace of the analysis.
 
 > **New: version 5.** All the tools have been reworked, with two new ones: SAXSpectations (residuals of fits) and Dammif (ab initio models).
-> For now version 5 runs from the Python scripts. The standalone apps (macOS `.app` and Windows `.exe`) of version 5 will come later; those of version 4 are still available below.
+> Standalone apps for macOS and Windows: see [Download](#-download). The Python scripts work too (see Installation).
 
 
 [A small **Wiki** is here](https://github.com/JMB-Scripts/SAXSier/wiki)
@@ -125,27 +125,22 @@ The result is in `dist/`: `SAXSier.app` on macOS; on Windows `SAXSier.exe` (a si
 
 ## 📥 Download
 
-**Version 5**: the standalone macOS app and Windows `.exe` are coming. In the meantime, use the Python scripts (see Installation).
+**Version 5**: download the latest version from the [**Releases page**](https://github.com/JMB-Scripts/SAXSier/releases/latest). Nothing to install, no administrator rights needed.
 
-**Version 4** (previous version):
+- **Mac** (Apple Silicon, M1 and later): `SAXSier-…-macOS.dmg`. Open it and drag SAXSier into Applications (or any folder).
+- **Windows** (64-bit): `SAXSier-…-Windows.exe`, a single file that runs as it is. If it is slow to start or blocked by an antivirus, use `SAXSier-…-Windows.zip` instead: unzip it and run `SAXSier.exe` in the folder.
+- **Linux**: coming soon. In the meantime, use the Python scripts (see Installation).
 
-**Mac** standalone version can be downloaded  :
+ATSAS (for GNOM and Dammif) and PyMOL or ChimeraX are not included: install them separately (see Optional programs).
 
-[here](https://cloud.univ-grenoble-alpes.fr/s/EXjXBqtzQf3MAsA)
+**First start.** The apps are not signed (I'm not an official developer), so the system asks for a confirmation once:
 
-If the app doesn't start go to 
-	1.	Open System Settings (or System Preferences on older macOS versions).
- 	2.	Go to Privacy & Security.
- 	3.	Scroll down to the Security section.
- 	4.	If macOS has blocked the app, you’ll see a message saying it was prevented from opening (I'm not an official developer).
- 	5.	Click “Open Anyway” to allow the app to run.
- 
- **Windows** standalone can be found:
- 
- [here](https://cloud.univ-grenoble-alpes.fr/s/Cq6eRomfxwRLSF4)
- 
- **Linux**  standalone can be found
- (coming soon)
+- **Mac**: if macOS says the app cannot be opened, go to System Settings > Privacy & Security, scroll down to the Security section and click "Open Anyway".
+- **Windows**: if a blue window says "Windows protected your PC", click "More info", then "Run anyway".
+
+The first start, and the first BIFT calculation, take a few more seconds: the next ones are faster.
+
+**Version 4** (previous version): [Mac](https://cloud.univ-grenoble-alpes.fr/s/EXjXBqtzQf3MAsA) and [Windows](https://cloud.univ-grenoble-alpes.fr/s/Cq6eRomfxwRLSF4).
 
 
 🧪 **Methodology & References**

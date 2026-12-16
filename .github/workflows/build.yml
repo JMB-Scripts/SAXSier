@@ -4,10 +4,17 @@
 #   page for 14 days; nothing is published.
 # - Pushing a tag such as v5.0 (or creating a release with this tag on GitHub): builds, then
 #   attaches the files to the release of this tag (Releases page).
+# - "Run workflow" with a release tag: builds the current code again and attaches the files to
+#   this release (if its first build failed, for instance).
 name: Build SAXSier
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release to attach the files to (for instance v5.0). Empty: test build only.'
+        required: false
+        default: ''
   push:
     tags: ['v*']
 
@@ -29,11 +36,11 @@ jobs:
       run:
         shell: bash
     env:
-      VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'test' }}
+      VERSION: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || 'test' }}
     steps:
       - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2     # this action has no short v10 tag
 
       - name: Build
         run: >
@@ -92,7 +99,7 @@ jobs:
           compression-level: 0     # already compressed
 
   release:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || inputs.release_tag != ''
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -102,7 +109,7 @@ jobs:
       - name: Attach the files to the release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           # The release may already exist if it was created on the GitHub page
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
