@@ -4,9 +4,9 @@
 
 An integrated, user-friendly suite for reduction, analysis, and visualization of SAXS and SEC-SAXS data.
 
-The idea is to get a maximum of information through various plots (Guinier, Nomalized Kratky, Volume of Corelation) at a glance.
+The idea is to get a maximum of information through various plots (Guinier, Normalized Kratky, Volume of Correlation) at a glance.
 
-All plots are automatically save as image and txt files in dedicated folder. This (at least for me) helps to keep an insightful trace of the analysis.
+All plots are automatically saved as image and txt files in a dedicated folder. This (at least for me) helps to keep an insightful trace of the analysis.
 
 > **New: version 5.** All the tools have been reworked, with two new ones: SAXSpectations (residuals of fits) and Dammif (ab initio models).
 > For now version 5 runs from the Python scripts. The standalone apps (macOS `.app` and Windows `.exe`) of version 5 will come later; those of version 4 are still available below.
@@ -24,7 +24,7 @@ All plots are automatically save as image and txt files in dedicated folder. Thi
 
 SAXSier is a software toolkit designed to streamline the Small-Angle X-ray Scattering (SAXS) analysis pipeline. It facilitates buffer subtraction for SEC-SAXS, automated Guinier assessment, molecular weight estimation, Pair-Distance Distribution $P(r)$ calculations, comparison of fits and ab initio modelling, bridging the gap between raw beamline data and biophysical interpretation.
 
-The suite is built with Python 3.10, PySide6, and Matplotlib, ensuring a modern, responsive interface for both Windows MacOS and Linux
+The suite is built with Python (3.10 to 3.13), PySide6, and Matplotlib, ensuring a modern, responsive interface for Windows, macOS and Linux.
 
 🛠️ **Included Tools**
 
@@ -68,11 +68,13 @@ Reads the fits of CRYSOL, DAMMIF, MONSA... (.fit, .fir) and shows the normalized
 
 Compares several models, recalculates χ², and detects systematic differences with the longest run test (used by CorMap).
 
-**6. Dammif (v1.0) - Ab initio Models** *(new)*
+**6. Dammif (v1.1) - Ab initio Models** *(new)*
 
-Starts from a GNOM .out file (Sexier can write it). Runs several DAMMIF at the same time, averages the models with DAMAVER and refines the result with DAMMIN.
+Starts from a GNOM .out file (Sexier can write it). Runs several DAMMIF at the same time, then "Average and refine": DAMAVER averages the checked models and DAMMIN refines the average.
 
-Fits, shape and similarity of the models at a glance. Opens the models in PyMOL or ChimeraX.
+Fits, shape, similarity and progress of the calculations at a glance. A summary shows which models were averaged and the clusters of similar shapes found by DAMAVER. "Main cluster only" and "Exclude outliers" choose the models of the next average.
+
+At the end of DAMMIN, the envelope of the refined model is written as a CCP4 map (`dam_ccp4.py`, beads smoothed at 12 Å, contour level giving the volume of the model). Opens the models and the envelope in PyMOL or ChimeraX. `dam_ccp4.py` can also be used alone: `python dam_ccp4.py model.cif`.
 
 **Needs ATSAS**, see below.
 
@@ -92,7 +94,13 @@ Activate the environment:
 conda activate saxsier_env
 ```
 
-Keep all the scripts in the same folder: they share common files (`saxs_common.py`, `saxs_plots.py`, `saxs_atsas.py`, `bift.py`).
+Or, without conda, install the packages with pip (exact versions in `requirements.txt`):
+
+```bash
+pip install -r requirements.txt
+```
+
+Keep all the scripts in the same folder: they share common files (`saxs_common.py`, `saxs_plots.py`, `saxs_atsas.py`, `bift.py`, `dam_ccp4.py`).
 
 Run the launcher:
 
@@ -104,6 +112,16 @@ python SAXSier-v5.py
 
 - [ATSAS](https://www.embl-hamburg.de/biosaxs/software.html), with a valid licence: needed by Dammif, and by Sexier for GNOM only. Developed with ATSAS 4.2.
 - PyMOL or ChimeraX: to open the models of Dammif.
+
+**Building the standalone app** (for developers)
+
+`SAXSier.spec` builds the app with PyInstaller, on macOS and on Windows. With [uv](https://docs.astral.sh/uv/), one command creates a clean environment and builds; nothing to install or activate:
+
+```bash
+uv run --no-project --python 3.13 --with-requirements requirements.txt --with pyinstaller==6.16.0 --with pillow pyinstaller --noconfirm SAXSier.spec
+```
+
+The result is in `dist/`: `SAXSier.app` on macOS; on Windows `SAXSier.exe` (a single file, nothing to install) and the `SAXSier` folder (starts faster, to be zipped). Windows on ARM (for instance in Parallels on an Apple Silicon Mac) needs the x64 Python, because numba has no Windows ARM version: replace `--python 3.13` by `--managed-python --python cpython-3.13-windows-x86_64-none`.
 
 ## 📥 Download
 
@@ -119,7 +137,7 @@ If the app doesn't start go to
 	1.	Open System Settings (or System Preferences on older macOS versions).
  	2.	Go to Privacy & Security.
  	3.	Scroll down to the Security section.
- 	4.	If macOS has blocked the app, you’ll see a message saying it was prevented from opening (I'm not a officla develloper).
+ 	4.	If macOS has blocked the app, you’ll see a message saying it was prevented from opening (I'm not an official developer).
  	5.	Click “Open Anyway” to allow the app to run.
  
  **Windows** standalone can be found:
@@ -170,14 +188,18 @@ Volkov, V. V., & Svergun, D. I. (2003). Uniqueness of ab initio shape determinat
 
 Svergun, D. I. (1999). Restoring low resolution structure of biological macromolecules from solution scattering using simulated annealing. Biophysical Journal, 76(6), 2879-2886.
 
+Envelope maps (dam_ccp4.py) are made with Gemmi
+
+Wojdyr, M. (2022). GEMMI: A library for structural biology. Journal of Open Source Software, 7(73), 4200.
+
 **Special Thanks**: 
 
-Acknowledgment to Jesse B. Hopkins with Raw, by making everything available it helps me a lot .
-(for instence, clearly, I had  no idea how to code bift).
+Acknowledgment to Jesse B. Hopkins with Raw, by making everything available it helps me a lot.
+(for instance, clearly, I had no idea how to code bift).
 
-📄 **License*** (because github ask for one)
+📄 **License** (because GitHub asks for one)
 
-Basically be aware it has been coded by a stupid biochemist (for this matter me), so might be some problems...
+Basically be aware it has been coded by a stupid biochemist (for this matter me), so there might be some problems...
 And do whatever you want to improve it. 
 
 SAXSier is distributed under the GNU General Public License v3 (see the LICENSE file), because its BIFT code is adapted from [BioXTAS RAW](https://github.com/jbhopkins/bioxtasraw), which uses this license. If you share a modified version, it must stay under the same license, with its source code.
