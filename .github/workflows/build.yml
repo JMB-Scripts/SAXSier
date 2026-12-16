@@ -1,0 +1,110 @@
+# Builds the SAXSier application on macOS and Windows.
+#
+# - "Run workflow" button (Actions tab): test build. The files can be downloaded from the run
+#   page for 14 days; nothing is published.
+# - Pushing a tag such as v5.0 (or creating a release with this tag on GitHub): builds, then
+#   attaches the files to the release of this tag (Releases page).
+name: Build SAXSier
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write          # needed to attach the files to the release
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest       # Apple Silicon (M1 and later)
+            name: macOS
+          - os: windows-latest     # x64, also runs on Windows ARM
+            name: Windows
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'test' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Build
+        run: >
+          uv run --no-project --python 3.13 --with-requirements requirements.txt
+          --with pyinstaller==6.16.0 --with pillow
+          pyinstaller --noconfirm SAXSier.spec
+
+      - name: Check that the application starts (macOS)
+        if: runner.os == 'macOS'
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          ./dist/SAXSier.app/Contents/MacOS/SAXSier &
+          sleep 40
+          kill -0 $! || { echo "The application stopped by itself"; exit 1; }
+          kill $!
+
+      - name: Check that the application starts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          foreach ($exe in "dist\SAXSier.exe", "dist\SAXSier\SAXSier.exe") {
+            $p = Start-Process -FilePath $exe -PassThru
+            Start-Sleep -Seconds 60
+            if ($p.HasExited) { Write-Error "$exe stopped by itself (code $($p.ExitCode))"; exit 1 }
+            Stop-Process -Id $p.Id -Force
+            Start-Sleep -Seconds 5
+          }
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir dmg
+          cp -R dist/SAXSier.app dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname "SAXSier" -srcfolder dmg -format UDZO \
+            "SAXSier-$VERSION-macOS.dmg"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item dist\SAXSier.exe "SAXSier-$env:VERSION-Windows.exe"
+          Compress-Archive -Path dist\SAXSier -DestinationPath "SAXSier-$env:VERSION-Windows.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SAXSier-${{ matrix.name }}
+          path: |
+            SAXSier-*.dmg
+            SAXSier-*.exe
+            SAXSier-*.zip
+          retention-days: 14
+          compression-level: 0     # already compressed
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Attach the files to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The release may already exist if it was created on the GitHub page
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "SAXSier $TAG" --generate-notes
+          gh release upload "$TAG" SAXSier-* --repo "$GITHUB_REPOSITORY" --clobber
