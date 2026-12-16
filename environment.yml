@@ -16,6 +16,7 @@ dependencies:
   - scipy
   - matplotlib
   - numba
+  - gemmi            # envelope maps (Dammif, dam_ccp4.py)
   
   # Build Tool
   - pyinstaller

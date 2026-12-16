@@ -4,3 +4,4 @@ scipy==1.15.2
 matplotlib==3.10.8
 numba==0.62.1
 PySide6-Essentials==6.9.3
+gemmi==0.7.5

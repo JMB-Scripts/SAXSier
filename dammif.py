@@ -1,5 +1,5 @@
 """
-Dammif v1.0: ab initio models with DAMMIF, DAMAVER and DAMMIN (part of the SAXSier suite).
+Dammif v1.1: ab initio models with DAMMIF, DAMAVER and DAMMIN (part of the SAXSier suite).
 It replaces the scripts 01-Dammif-Start, 02-Dammif-Analysis and 03-Dammif-Damaver.
 
 WORKFLOW
@@ -7,17 +7,22 @@ WORKFLOW
    method is GNOM). The models already calculated from this file are shown again.
 2. "Start DAMMIF" adds models. Several are calculated at the same time; the others wait.
    10 models are a minimum, 20 are better.
-3. "Average (DAMAVER)" superimposes and averages the checked models. With "Then refine with
-   DAMMIN", the average is the starting point of a last model, which fits the data
-   (an average does not fit them).
-4. Click on a row to see its fit and its shape. "Open in ..." shows it in PyMOL or ChimeraX.
+3. "Average and refine" superimposes and averages the checked models (DAMAVER), then refines
+   the average with DAMMIN: an average does not fit the data, the refined model does.
+   DAMAVER keeps every model it is given, but sorts them into clusters of similar shapes.
+   When a folder is opened, the models of the main cluster of its last average are checked.
+   "Main cluster only" and "Exclude outliers" check the models again; the boxes can be changed.
+4. Click on a row to see its fit and its shape. "Open in ..." shows it in PyMOL or ChimeraX,
+   with the envelope of the refined model (CCP4 map, see dam_ccp4.py).
 
 FILES, in <name>_Dammif next to the .out file
 - <name>.out      : copy of the P(r) file
 - 01, 02...       : one folder per model (01-1.cif = model, 01.fir = fit to the data)
-- Damaver-1-10    : average of models 1 to 10. damaver-global-damaver.cif = volume occupied by
-                    all the models, damaver-global-damfilt.cif = most occupied part,
-                    man-1.cif = model refined by DAMMIN, man.fir = its fit
+- Damaver-4models : average of 4 models (-v2, -v3... for the next ones; the models used are
+                    listed above the table). Former names such as Damaver-1-10 are read too.
+                    damaver-global-damaver.cif = volume occupied by all the models, damaver-global-damfilt.cif = most occupied part,
+                    man-1.cif = model refined by DAMMIN, man.fir = its fit,
+                    man-1.ccp4 = its envelope (beads smoothed at 12 A)
 The folders made by the old scripts are recognised: new models are added to them.
 
 METHODS
@@ -27,7 +32,9 @@ METHODS
   ICP is the default method of DAMAVER; NSD is the older one, about 1 or less for similar models.
   Values of the two methods cannot be compared.
 - Cluster: group of similar models found by DAMAVER. Several clusters mean that several different
-  shapes explain the data.
+  shapes explain the data. The main cluster is the largest one.
+- Outlier: model whose mean distance to the others exceeds the mean of these distances by more
+  than 2 standard deviations (rule of the former versions of DAMAVER).
 - The star marks the most representative model, the closest to all the others.
 - A SAXS curve does not distinguish a shape from its mirror image. DAMAVER tries both.
 """
@@ -39,7 +46,9 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
 from itertools import count
+from pathlib import Path
 
 from saxs_common import BLUE, DARK_RED, set_role, run_standalone, breakable, UNIT_AUTO
 from saxs_plots import PlotTabs, NumberItem, color_icon, cursor_text, curve_colors, log_limits
@@ -53,7 +62,7 @@ from matplotlib.figure import Figure
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QMainWindow, QMessageBox, QPushButton, QSpinBox, QSplitter, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -63,6 +72,7 @@ SYMMETRIES = ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8",
 ANISOMETRIES = {"Unknown": None, "Prolate": "P", "Oblate": "O"}
 METHODS = ["ICP", "NSD"]
 WAITING, RUNNING, DONE, FAILED, UNFINISHED = "waiting", "running", "done", "failed", "unfinished"
+MAP_RESOLUTION = 12.0       # smoothing of the envelope of the refined model (Å)
 
 
 ###############################################
@@ -118,14 +128,20 @@ class Entry:
     def file(self, name):
         return os.path.join(self.path, name)
 
-    def load(self):
-        """Reads the files. Raises OSError or ValueError if the model is not complete."""
+    def log_file(self):
+        return self.file("man.log" if self.is_average else f"{self.name}.log")
+
+    def load(self, refining=False):
+        """
+        Reads the files. Raises OSError or ValueError if the model is not complete.
+        refining: DAMMIN is still running, its files are not final.
+        """
         if self.is_average:
             self.similarity = Similarity(self.path)
             self.envelope = BeadModel(self.file("damaver-global-damaver.cif"))
             refined = os.path.exists(self.file("man-1.cif"))
             self.model = BeadModel(self.file("man-1.cif" if refined else "damaver-global-damfilt.cif"))
-            self.message = "refined" if refined else "average"
+            self.message = "refining" if refining else "refined" if refined else "average"
             fit_file = self.file("man.fir")
         else:
             self.model = BeadModel(self.file(f"{self.name}-1.cif"))
@@ -137,13 +153,13 @@ class Entry:
         if os.path.exists(fit_file):
             self.fit = FitFile(fit_file)
             self.fit.set_unit(UNIT_AUTO)
-        self.state = DONE
+        self.state = RUNNING if refining else DONE
 
     def steps(self):
-        """R factor after each step, read in the log of DAMMIF: progress of the calculation."""
+        """R factor after each step, read in the log of DAMMIF or DAMMIN: progress of the calculation."""
         try:
-            with open(self.file(f"{self.name}.log"), encoding='utf-8', errors='replace') as f:
-                return [float(x) for x in re.findall(r"^ Rf:\s*([\d.]+)", f.read(), re.MULTILINE)]
+            with open(self.log_file(), encoding='utf-8', errors='replace') as f:
+                return [float(x) for x in re.findall(r"^\s*Rf:\s*([\d.]+)", f.read(), re.MULTILINE)]
         except (OSError, ValueError):
             return []
 
@@ -169,6 +185,9 @@ class Similarity:
             number = int(re.search(r"cluster(\d+)-summary", path).group(1))
             for name in self._included(path)[0]:
                 self.clusters[name] = number
+        if not self.clusters:
+            # No cluster file: DAMAVER found a single group
+            self.clusters = dict.fromkeys(self.names, 1)
         self.representative = self._included(os.path.join(folder, "damaver-global-summary.txt"))[1]
 
     @staticmethod
@@ -178,6 +197,24 @@ class Similarity:
         best = re.search(r"Most representative:\s+(\S+)", text)
         names = re.findall(r"^\s*\d+\s+Included\s+(\S+)", text, re.M)
         return [n.removesuffix("-1.cif") for n in names], best.group(1).removesuffix("-1.cif") if best else None
+
+    def sizes(self):
+        """Number of models of each cluster, the largest first."""
+        return sorted(Counter(self.clusters.values()).values(), reverse=True)
+
+    def main_cluster(self):
+        """Models of the largest cluster (the first one if two have the same size)."""
+        counts = Counter(self.clusters.values())
+        main = min(counts, key=lambda c: (-counts[c], c))
+        return [n for n in self.names if self.clusters.get(n) == main]
+
+    def outliers(self):
+        """Models whose mean distance to the others exceeds the mean by more than 2 SD."""
+        means = np.array([self.model_means[n] for n in self.names])
+        if len(means) < 3:
+            return []
+        limit = means.mean() + 2 * means.std(ddof=1)
+        return [n for n, m in zip(self.names, means) if m > limit]
 
     def order(self):
         """Order of the models in the plot: the clusters are grouped."""
@@ -285,8 +322,8 @@ class DammifThread(QThread):
 
 
 class DamaverThread(QThread):
-    """DAMAVER on the chosen models, then DAMMIN if a symmetry is given."""
-    phase = Signal(str)
+    """DAMAVER on the chosen models, DAMMIN from their average, then the envelope of the refined model."""
+    phase = Signal(str)          # "DAMAVER", "DAMMIN" or "MAP"
 
     def __init__(self, folder, out_name, name, models, method, symmetry):
         super().__init__()
@@ -308,18 +345,43 @@ class DamaverThread(QThread):
             for model, file in zip(self.models, files):
                 shutil.copyfile(os.path.join(self.folder, model, file), os.path.join(path, file))
             atsas = find_atsas()
-            self.phase.emit("DAMAVER: superimposing the models...")
+            self.phase.emit("DAMAVER")
             atsas.run("damaver", f"--method={self.method}", *files, cwd=path, abort=self.abort)
             averaged = True
-            if self.symmetry:
-                self.phase.emit("DAMMIN: refining the average...")
-                atsas.run("dammin", f"../{self.out_name}", "--mo=S", f"--sy={self.symmetry}", "--lo=man",
-                          "--svfile=damaver-global-damstart.cif", cwd=path, abort=self.abort)
+            self.phase.emit("DAMMIN")
+            atsas.run("dammin", f"../{self.out_name}", "--mo=S", f"--sy={self.symmetry}", "--lo=man",
+                      "--svfile=damaver-global-damstart.cif", cwd=path, abort=self.abort)
         except (AtsasError, OSError) as e:
             if not self.abort.is_set():
                 self.error = ("DAMMIN: " if averaged else "DAMAVER: ") + _last_line(e)
             if not averaged:
                 shutil.rmtree(path, ignore_errors=True)
+            else:
+                # The average is kept, without the files of the unfinished refinement
+                for file in glob.glob(os.path.join(glob.escape(path), "man*")):
+                    os.remove(file)
+            return
+        self.phase.emit("MAP")
+        try:
+            if envelope_map(path) is None:
+                self.error = "Envelope map not made: the module gemmi is missing (pip install gemmi)."
+        except (OSError, ValueError, RuntimeError) as e:
+            self.error = f"Envelope map: {e}"
+
+
+def envelope_map(folder):
+    """
+    (path, contour level) of the envelope of the refined model, man-1.ccp4, made if missing.
+    The level gives the envelope the volume of the model. None if the module gemmi is missing.
+    """
+    try:
+        import dam_ccp4
+    except ImportError:
+        return None
+    cif, path = os.path.join(folder, "man-1.cif"), os.path.join(folder, "man-1.ccp4")
+    if not os.path.exists(path) or os.path.getmtime(path) < os.path.getmtime(cif):
+        dam_ccp4.structure_to_ccp4(Path(cif), Path(path), resolution=MAP_RESOLUTION)
+    return path, dam_ccp4.contour_level(path, BeadModel(cif).value('Total excluded DAM volume'))
 
 
 ###############################################
@@ -427,26 +489,45 @@ def draw_shape(fig, r):
     axes[2].plot([-10, 10], [-0.97 * half] * 2, color='black', lw=2)
     axes[2].text(0, -0.93 * half, '20 Å', ha='center', va='bottom', fontsize='small')
     text = {"refined": "refined by DAMMIN, all the models in grey",
+            "refining": "DAMMIN running, all the models in grey",
             "average": "most occupied part, all the models in grey"}.get(entry.message, "DAMMIF model")
     fig.suptitle(f'Shape: {entry.name} ({text})')
 
 
-def draw_similarity(fig, r):
-    """Distances between the models if DAMAVER was used, otherwise progress of the calculations."""
+def draw_progress(fig, r):
+    """R factor at each step: DAMMIN for an average, otherwise the DAMMIF models."""
     ax = fig.subplots()
+    ax.set(xlabel='Step', ylabel='R factor')
+    ax.grid(True, alpha=0.5)
+    shown = r['shown']
+    # DAMMIF running: its models. Otherwise the average refined or shown.
+    average = r['refining'] or (shown if shown and shown.is_average and not r['busy'] else None)
+    if average:
+        steps = [x for x in average.steps() if x > 0]
+        state = "running" if average is r['refining'] else "finished"
+        ax.set_title(f'Progress of DAMMIN, {average.name} ({state if steps else "not refined"})')
+        if steps:
+            ax.plot(range(1, len(steps) + 1), steps, lw=1.2, color=DARK_RED)
+            ax.set_yscale('log')
+        return
+    ax.set_title('Progress of DAMMIF')
+    for e in r['models']:
+        steps = [x for x in e.steps() if x > 0]
+        if steps:
+            ax.plot(range(1, len(steps) + 1), steps, lw=1, color=e.color,
+                    label=e.name if e.state == RUNNING else None)
+            ax.set_yscale('log')
+    if ax.get_legend_handles_labels()[1]:
+        ax.legend(title='running', fontsize='small')
+
+
+def draw_similarity(fig, r):
+    """Distances between the models if DAMAVER was used, otherwise progress of DAMMIF."""
     s = r['average'].similarity if r['average'] else None
     if not s:
-        ax.set(title='Progress of DAMMIF', xlabel='Step', ylabel='R factor')
-        ax.grid(True, alpha=0.5)
-        for e in r['models']:
-            steps = [x for x in e.steps() if x > 0]
-            if steps:
-                ax.plot(range(1, len(steps) + 1), steps, lw=1, color=e.color,
-                        label=e.name if e.state == RUNNING else None)
-                ax.set_yscale('log')
-        if ax.get_legend_handles_labels()[1]:
-            ax.legend(title='running', fontsize='small')
+        draw_progress(fig, r)
         return
+    ax = fig.subplots()
     order = s.order()
     matrix = s.matrix[np.ix_(order, order)]
     n = len(order)
@@ -478,7 +559,7 @@ def draw_overview(fig, r):
     draw_pr(parts[1], r)
     parts = bottom.subfigures(1, 2, width_ratios=[1.3, 1])
     draw_shape(parts[0], r)
-    draw_similarity(parts[1], r)
+    (draw_progress if r['busy'] else draw_similarity)(parts[1], r)
 
 
 TABS = [
@@ -487,6 +568,7 @@ TABS = [
     ("P(r)", draw_pr, 11),
     ("Shape", draw_shape, 11),
     ("Similarity", draw_similarity, 11),
+    ("Progress", draw_progress, 11),
 ]
 
 
@@ -524,6 +606,13 @@ def _viewer_files(entry):
     if entry.message == "refined":
         files[1] = (*files[1][:2], "hidden", radius)
         files.append(("refined", entry.file("man-1.cif"), "beads", radius))
+        try:
+            envelope = envelope_map(entry.path)
+        except (OSError, ValueError, RuntimeError):
+            envelope = None
+        if envelope:
+            files[0] = (*files[0][:2], "hidden surface", radius)
+            files.append(("envelope", envelope[0], "map", envelope[1]))
     for n in entry.similarity.names:
         path = entry.file(f"damaver-global-{n}-1r.cif")
         if os.path.exists(path):
@@ -537,19 +626,30 @@ def viewer_script(viewer, entry):
     lines = []
     for k, (name, path, look, radius) in enumerate(_viewer_files(entry), start=1):
         path = path.replace(os.sep, "/")
-        if viewer == "PyMOL":
+        if look == "map":
+            level = radius            # contour level of the map, or None
+            if viewer == "PyMOL":
+                lines += [f"cmd.load({path!r}, {name!r})",
+                          f"isosurface {name}_surface, {name}" + (f", {level:.5g}" if level else ""),
+                          f"color grey70, {name}_surface", f"set transparency, 0.5, {name}_surface",
+                          f"disable {name}"]
+            else:
+                lines += [f'open "{path}" name {name}',
+                          f"volume #{k} style surface color lightgray transparency 0.5"
+                          + (f" level {level:.5g}" if level else "")]
+        elif viewer == "PyMOL":
             # The PyMOL commands split their arguments at the commas: python form for the path
             lines += [f"cmd.load({path!r}, {name!r})", f"hide everything, {name}",
                       f"alter {name}, vdw={radius}"]
             lines += [f"show surface, {name}", f"set transparency, 0.6, {name}", f"color grey80, {name}"] \
-                if look == "surface" else [f"show spheres, {name}"]
-            lines += [f"disable {name}"] if look == "hidden" else []
+                if look.endswith("surface") else [f"show spheres, {name}"]
+            lines += [f"disable {name}"] if look.startswith("hidden") else []
         else:
             lines += [f'open "{path}" name {name}', f"hide #{k} cartoons", f"size #{k} atomRadius {radius}"]
             lines += [f"hide #{k} atoms", f"surface #{k}", f"color #{k} light gray",
                       f"transparency #{k} 60 target s"] \
-                if look == "surface" else [f"show #{k} atoms", f"style #{k} sphere"]
-            lines += [f"hide #{k} models"] if look == "hidden" else []
+                if look.endswith("surface") else [f"show #{k} atoms", f"style #{k} sphere"]
+            lines += [f"hide #{k} models"] if look.startswith("hidden") else []
     lines += ["rebuild", "orient"] if viewer == "PyMOL" else ["view"]
     return "\n".join(lines) + "\n"
 
@@ -564,11 +664,13 @@ COLUMNS = ["Model", "State", "χ²", "Dmax (Å)", "Rg (Å)", "Volume (Å³)", "S
 class DammifApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("JMB-Scripts: Dammif v1.0, ab initio models")
+        self.setWindowTitle("JMB-Scripts: Dammif v1.1, ab initio models")
         self.setAcceptDrops(True)
         self.out = self.folder = self.gnom = None
         self.entries = []
         self.thread_run = None              # DammifThread or DamaverThread at work
+        self.finish = None                  # what to do when it ends
+        self.refining = None                # average being calculated by DamaverThread
         self.phase = ""
         self.started = 0.0
         self.last_draw = 0.0
@@ -593,6 +695,8 @@ class DammifApp(QMainWindow):
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
         self.table.horizontalHeaderItem(7).setToolTip("Mean distance to the other models (DAMAVER)")
+        self.table.horizontalHeaderItem(8).setToolTip(
+            "Cluster of the model in the average shown. 'not used': the model is not in this average")
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -604,9 +708,17 @@ class DammifApp(QMainWindow):
         self.table.itemChanged.connect(self._on_check)
         self.table.itemSelectionChanged.connect(self._draw)
 
+        self.summary_label = QLabel()
+        self.summary_label.setWordWrap(True)
+        bottom = QWidget()
+        bottom_box = QVBoxLayout(bottom)
+        bottom_box.setContentsMargins(0, 4, 0, 0)
+        bottom_box.addWidget(self.summary_label)
+        bottom_box.addWidget(self.table, stretch=1)
+
         splitter = QSplitter(Qt.Vertical)
         splitter.addWidget(self.plots)
-        splitter.addWidget(self.table)
+        splitter.addWidget(bottom)
         splitter.setSizes([660, 220])
         splitter.setCollapsible(0, False)
         layout.addWidget(self._build_controls())
@@ -666,12 +778,17 @@ class DammifApp(QMainWindow):
         box.addWidget(self.start_button)
 
         box.addSpacing(8)
-        box.addWidget(QLabel("<b>2. Average (checked models)</b>"))
+        box.addWidget(QLabel("<b>2. Average and refine</b>"))
+        hint().setText("The checked models are averaged (DAMAVER), then the average is refined (DAMMIN).")
+        self.main_button = button("Main cluster only", self._check_main_cluster)
+        self.main_button.setToolTip("Checks the models of the largest cluster of the average shown")
+        self.outliers_button = button("Exclude outliers", self._check_without_outliers)
+        self.outliers_button.setToolTip("Checks the models of the average shown, except those whose mean "
+                                        "distance to the others exceeds the mean by more than 2 SD")
+        add_row(self.main_button, self.outliers_button)
+        self.selection_label = hint()
         self.method_combo = menu("Compare with:", METHODS)
-        self.refine_checkbox = QCheckBox("Then refine with DAMMIN")
-        self.refine_checkbox.setChecked(True)
-        box.addWidget(self.refine_checkbox)
-        self.average_button = button("Average (DAMAVER)", self._start_damaver)
+        self.average_button = button("Average and refine", self._start_damaver)
         box.addWidget(self.average_button)
 
         box.addSpacing(8)
@@ -730,8 +847,11 @@ class DammifApp(QMainWindow):
         self.out, self.gnom, self.folder = path, gnom, folder
         self.entries = list_entries(folder)
         self._color_models()
+        if self._averages():
+            self._check(self._averages()[-1].similarity.main_cluster())
         self.phase = ""
         self.saved_label.setText("")
+        self.selection_label.setText("")
         self._update()
 
     def _models(self):
@@ -742,6 +862,29 @@ class DammifApp(QMainWindow):
 
     def _checked(self):
         return [e for e in self._models() if e.checked and e.state == DONE]
+
+    def _check(self, names):
+        """Checks these models, and only them."""
+        for e in self._models():
+            e.checked = e.state == DONE and e.name in names
+
+    def _check_main_cluster(self):
+        average = self._shown_average()
+        if average:
+            names = average.similarity.main_cluster()
+            self._check(names)
+            self.selection_label.setText(f"Main cluster of {average.name}: {', '.join(names)}")
+            self._fill_table()
+
+    def _check_without_outliers(self):
+        average = self._shown_average()
+        if average:
+            s = average.similarity
+            outliers = s.outliers()
+            self._check([n for n in s.names if n not in outliers])
+            self.selection_label.setText(f"{average.name}: " + (f"outliers excluded: {', '.join(outliers)}"
+                                                                if outliers else "no outlier"))
+            self._fill_table()
 
     def _color_models(self):
         models = self._models()
@@ -763,6 +906,7 @@ class DammifApp(QMainWindow):
 
     def _start(self, thread, finished):
         self.thread_run = thread
+        self.finish = finished
         thread.finished.connect(finished)
         self.started = time.monotonic()
         self.saved_label.setText("")
@@ -818,30 +962,50 @@ class DammifApp(QMainWindow):
         if not self._atsas_ready():
             return
         names = [e.name for e in models]
-        base = f"Damaver-{int(names[0])}-{int(names[-1])}"
+        base = f"Damaver-{len(names)}models"
         name = next(n for n in (base if k == 1 else f"{base}-v{k}" for k in count(1))
                     if not os.path.exists(os.path.join(self.folder, n)))
         thread = DamaverThread(self.folder, os.path.basename(self.out), name, names,
-                               self.method_combo.currentText(),
-                               symmetries.pop() if self.refine_checkbox.isChecked() else None)
+                               self.method_combo.currentText(), symmetries.pop() or "P1")
         thread.phase.connect(self._on_phase)
+        self.refining = Entry(self.folder, name, RUNNING)
+        self.refining.checked, self.refining.message = False, "averaging"
+        self.entries.insert(len(self._averages()), self.refining)       # averages first
+        self.selection_label.setText("")
         self._start(thread, self._on_damaver_finished)
+        self._select(self.refining)
 
-    def _on_phase(self, text):
-        self.phase = text
-        self._show_status()
+    PHASES = {"DAMAVER": "1/2 DAMAVER: superimposing the models...",
+              "DAMMIN": "2/2 DAMMIN: refining the average...",
+              "MAP": "Envelope map..."}
+
+    def _on_phase(self, phase):
+        self.phase = self.PHASES[phase]
+        if phase == "DAMMIN" and self.refining:
+            self._load_refining()
+            self._update()
+        else:
+            self._show_status()
+
+    def _load_refining(self):
+        """Reads the average while DAMMIN refines it. Its files may be incomplete."""
+        try:
+            self.refining.load(refining=True)
+        except (OSError, ValueError):
+            pass
 
     def _on_damaver_finished(self):
         thread = self.thread_run
         if thread is None:
             return
-        entry = Entry(self.folder, thread.name, UNFINISHED)
+        entry, self.refining = self.refining, None
         if os.path.isdir(entry.path):
             try:
                 entry.load()
-                self.entries.insert(len(self.entries) - len(self._models()), entry)    # averages first
             except (OSError, ValueError) as e:
                 thread.error = thread.error or str(e)
+        if entry.state != DONE:
+            self.entries.remove(entry)
         self._on_finished()
         if entry.state == DONE:
             self._select(entry)
@@ -873,9 +1037,10 @@ class DammifApp(QMainWindow):
     def _on_timer(self):
         self._show_status()
         self._show_progress()
-        average = self._shown_average()
-        if isinstance(self.thread_run, DammifThread) and not average and time.monotonic() - self.last_draw > 5:
-            self._draw()                  # curves of the progress
+        if self._busy() and time.monotonic() - self.last_draw > 5:
+            if self.refining and self.refining.message == "refining":
+                self._load_refining()
+            self._draw()                  # curves of the progress, current model of DAMMIN
 
     def _show_status(self):
         text = self.phase
@@ -900,13 +1065,18 @@ class DammifApp(QMainWindow):
                 self.table.selectRow(row)
                 self.table.scrollToItem(self.table.item(row, 0))
 
+    def _ready(self, entry):
+        """Finished, or average being refined whose files could be read."""
+        return entry.state == DONE or (entry is self.refining and entry.model is not None)
+
     def _shown(self):
-        """Selected row, otherwise the last average, otherwise the last finished model."""
+        """Selected row, otherwise the average being refined, the last average, the last model."""
         selected = self._selected()
-        if selected and selected.state == DONE:
+        if selected and self._ready(selected):
             return selected
         finished = [e for e in self._models() if e.state == DONE]
-        return next(iter(self._averages()[-1:] + finished[-1:]), None)
+        refining = [self.refining] if self.refining and self._ready(self.refining) else []
+        return next(iter(refining + self._averages()[-1:] + finished[-1:]), None)
 
     def _shown_average(self):
         """Average whose similarity is shown: the selected one, or the last one."""
@@ -914,6 +1084,26 @@ class DammifApp(QMainWindow):
         if shown and shown.is_average:
             return shown
         return self._averages()[-1] if self._averages() else None
+
+    def _summary(self):
+        """What the average shown contains, in one line."""
+        average = self._shown_average()
+        if not average:
+            return "No average yet." if self._models() else ""
+        s = average.similarity
+        sizes = s.sizes()
+        text = (f"<b>{average.name}</b>: {len(s.names)} models averaged ({', '.join(s.names)}), "
+                f"{len(sizes)} cluster(s) ({', '.join(map(str, sizes))}). "
+                f"Main cluster: {', '.join(s.main_cluster())}.")
+        chi2 = (average.fit.chi2 if average.fit.chi2 is not None else average.fit.file_chi2) \
+            if average.fit else None
+        if average.message == "refined":
+            text += " Refined by DAMMIN" + (f", χ² = {chi2:.2f}." if chi2 is not None else ".")
+        elif average.message == "refining":
+            text += " DAMMIN is running."
+        else:
+            text += " Not refined."
+        return text
 
     def _update(self):
         lines = ["Drag and drop a GNOM .out file here"]
@@ -927,6 +1117,8 @@ class DammifApp(QMainWindow):
         self._draw()
 
     def _state_text(self, e):
+        if e.state == RUNNING and e.is_average:
+            return "DAMAVER" if e.message == "averaging" else f"DAMMIN step {len(e.steps())}"
         if e.state == RUNNING:
             return f"step {len(e.steps())}"
         if e.state == DONE:
@@ -963,7 +1155,7 @@ class DammifApp(QMainWindow):
             size, rg, volume = (e.model.value(n) if e.model else None for n in
                                 ('Maximum distance', 'Radius of gyration', 'Total excluded DAM volume'))
             mean = s.mean if s and e is average else s.model_means.get(e.name) if s else None
-            cluster = s.clusters.get(e.name) if s else None
+            cluster = s.clusters.get(e.name, "not used") if s and not e.is_average else None
             state = NumberItem(self._state_text(e), row)
             if e.state in (FAILED, UNFINISHED):
                 state.setForeground(Qt.red)
@@ -974,7 +1166,8 @@ class DammifApp(QMainWindow):
                                         np.inf if value is None else value))
             cells.append(NumberItem(e.symmetry or "-", row))
             cells.append(NumberItem("-" if mean is None else f"{mean:.2f}", np.inf if mean is None else mean))
-            cells.append(NumberItem("-" if cluster is None else str(cluster), np.inf if cluster is None else cluster))
+            cells.append(NumberItem("-" if cluster is None else str(cluster),
+                                    cluster if isinstance(cluster, int) else np.inf))
             for column, cell in enumerate(cells, start=1):
                 self.table.setItem(row, column, cell)
         self.table.setSortingEnabled(True)
@@ -982,6 +1175,7 @@ class DammifApp(QMainWindow):
         if selected in self.entries:
             self._select(selected)
         self.table.blockSignals(False)
+        self.summary_label.setText(self._summary())
         self._enable_buttons()
 
     def _on_check(self, item):
@@ -993,9 +1187,11 @@ class DammifApp(QMainWindow):
         busy = self._busy()
         self.open_button.setEnabled(not busy)
         self.start_button.setEnabled(bool(self.out) and not busy)
-        self.average_button.setEnabled(len(self._checked()) >= 2 and not busy)
-        self.average_button.setText(f"Average {len(self._checked())} models (DAMAVER)"
-                                    if len(self._checked()) >= 2 else "Average (DAMAVER)")
+        n = len(self._checked())
+        self.average_button.setEnabled(n >= 2 and not busy)
+        self.average_button.setText(f"Average and refine {n} models" if n >= 2 else "Average and refine")
+        for b in (self.main_button, self.outliers_button):
+            b.setEnabled(not busy and self._shown_average() is not None)
         self.stop_button.setVisible(busy)
         shown = self._shown()
         for b in self.viewer_buttons.values():
@@ -1005,7 +1201,8 @@ class DammifApp(QMainWindow):
     def _result(self):
         if not self.out:
             return None
-        return dict(gnom=self.gnom, models=self._models(), shown=self._shown(), average=self._shown_average())
+        return dict(gnom=self.gnom, models=self._models(), shown=self._shown(), average=self._shown_average(),
+                    refining=self.refining, busy=self._busy())
 
     def _draw(self):
         self.last_draw = time.monotonic()
@@ -1059,7 +1256,7 @@ class DammifApp(QMainWindow):
             self.thread_run.wait()
             # The end of the calculation is handled now, not when Qt delivers the signal
             self.thread_run.finished.disconnect()
-            self._on_finished()
+            self.finish()
         return True
 
     def _reset(self):
