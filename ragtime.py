@@ -1,13 +1,18 @@
 """
-Ragtime v6.0: analysis of SEC-SAXS series (part of the SAXSier suite).
+Ragtime v6.1: analysis of SEC-SAXS series (part of the SAXSier suite).
 
 WORKFLOW
 1. Select the folder of .dat files. The frame with the highest integral ("best" frame)
    is analysed automatically and its Guinier range is applied to every frame.
 2. Change qmin/qmax if needed, then "Update Ragtime".
-3. Drag with the mouse on one of the two right-hand plots to choose the frames to merge.
-   The selection can be moved or resized, or typed in First/Last.
-4. "Extract & Average Peak" copies these frames to a new Peak-N folder and writes their average.
+3. The strip above the right-hand plots shows I(0) of the whole series. Its two grey bars set
+   the frames shown below (zoom): drag them, or click on the strip to move the zoom there.
+4. Drag the two green bars to choose the frames to merge, or type First/Last.
+   A click on a plot, away from the bars, shows that frame on the left.
+   The "Selection" tab shows these frames as SAXSting does (curves divided by I(0), Guinier,
+   Kratky, Vc integral), coloured from the first frame (dark blue) to the last (orange): a drift
+   along the peak shows as a gradient.
+5. "Extract & Average Peak" copies these frames to a new Peak-N folder and writes their average.
 
 CONVENTIONS
 - Frame numbers are those of the file names, as in SubMe: the number in {braces}, otherwise
@@ -35,11 +40,11 @@ from saxs_common import (
     sort_frames, breakable,
     guinier_fit, find_guinier_region, mw_from_vc, average_normalized,
 )
-from saxs_plots import PlotTabs, MwLimitRow, new_canvas, cursor_text
+from saxs_plots import PlotTabs, MwLimitRow, new_canvas, cursor_text, TABS
+from saxsting import Curve, draw_overview as draw_comparison
 
 import numpy as np
 import matplotlib
-from matplotlib.widgets import SpanSelector
 from scipy.integrate import simpson
 
 from PySide6.QtCore import Qt, QTimer
@@ -50,18 +55,64 @@ from PySide6.QtWidgets import (
 
 
 ###############################################
+# Frames to merge, compared as in SAXSting
+###############################################
+
+class FrameCurve(Curve):
+    """One frame, with the Guinier fit and MW limit of Ragtime, drawn by the SAXSting functions."""
+
+    def __init__(self, name, data, fit, limit, color):
+        self.path = self.name = name
+        self.q, self.i, self.err = data.T
+        self.fit, self.limit, self.color = fit, limit, color
+        self.checked = True
+        self.mw = mw_from_vc(self.q, self.i, fit.i0, fit.rg, limit)
+
+
+def draw_selection(fig, r):
+    """The frames to merge: curves / I(0), Guinier, Kratky and Vc integral, coloured by frame."""
+    selection = r.get('selection')
+    if not selection or not selection['curves']:
+        ax = fig.subplots()
+        ax.set_axis_off()
+        ax.text(0.5, 0.5, "Select the frames to merge with the green bars",
+                ha='center', va='center', transform=ax.transAxes)
+        return
+    # The most intense frames are drawn last, above the noisy ones of the edges of the peak
+    curves = sorted(selection['curves'], key=lambda c: c.fit.i0)
+    draw_comparison(fig, dict(curves=curves, selected=None, normalized=True,
+                              log_q=False, legend=False))
+    first, last = selection['frames']
+    title = f"Frames {first} (dark blue) to {last} (orange): {len(selection['curves'])} curves"
+    if selection['rejected']:
+        title += f" (without Guinier fit: {', '.join(selection['rejected'])})"
+    fig.suptitle(title)
+
+
+RAGTIME_TABS = TABS + [("Selection", draw_selection, 9)]
+
+# Dark blue -> purple -> orange: no green nor pale yellow, readable by colour-blind people
+FRAME_COLORS = matplotlib.colors.ListedColormap(matplotlib.colormaps['plasma'](np.linspace(0, 0.8, 256)))
+
+
+###############################################
 # Main window
 ###############################################
 
 class SAXSAnalysisApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("JMB-Scripts: Ragtime v6.0, SEC-SAXS analysis")
+        self.setWindowTitle("JMB-Scripts: Ragtime v6.1, SEC-SAXS analysis")
 
         self.worker = None
-        self.spans = []
         self._clear_data()
         self._build_ui()
+
+        # The plots of the series are saved once the zoom stops changing
+        self.series_save_timer = QTimer(self)
+        self.series_save_timer.setSingleShot(True)
+        self.series_save_timer.setInterval(800)
+        self.series_save_timer.timeout.connect(self._save_ragtime)
 
         # Guinier_Analysis.png is saved once browsing stops, not at every frame
         self.save_timer = QTimer(self)
@@ -83,8 +134,15 @@ class SAXSAnalysisApp(QMainWindow):
         self.result = None            # everything needed to plot the current frame
         self.reference = None         # Guinier fit of the best frame
         self.batch = None             # index, frame, i0, rg, mw arrays of the last Ragtime run
-        self.ragtime_axes = []
+        self.view = None              # (first, last) frames shown on the right-hand plots
+        self.ragtime_axes = []        # Rg and MW axes, which share the frame axis
+        self.main_axes = []           # I(0) axes behind them, where the bars are drawn
+        self.strip_ax = None          # I(0) of the whole series, with the zoom bars
         self.frame_markers = []
+        self.bars = {}                # vertical bars: 'first', 'last' (green), 'low', 'high' (grey)
+        self.shades = []              # shaded areas drawn with the bars
+        self.drag = None              # bar being dragged, or the position of a click
+        self.compared = None          # frames to merge as curves, for the Selection tab
 
     @property
     def output_path(self):
@@ -102,8 +160,10 @@ class SAXSAnalysisApp(QMainWindow):
         layout = QHBoxLayout(central)
         layout.setContentsMargins(8, 8, 8, 8)
 
-        self.tabs = PlotTabs(self._show_cursor)
-        self.ragtime_canvas = new_canvas(self._show_cursor)
+        self.tabs = PlotTabs(self._show_cursor, RAGTIME_TABS)
+        self.ragtime_canvas = new_canvas(self._on_motion)
+        self.ragtime_canvas.mpl_connect('button_press_event', self._on_press)
+        self.ragtime_canvas.mpl_connect('button_release_event', self._on_release)
 
         layout.addWidget(self.tabs, stretch=1)
         layout.addWidget(self._build_controls())
@@ -183,17 +243,16 @@ class SAXSAnalysisApp(QMainWindow):
         self.limit.changed.connect(self._on_limit_changed)
         box.addWidget(self.limit)
 
-        section("Analysis range (optional)")
-        self.start_entry, self.end_entry = entries("Start", "End")
-        self.run_button = button("Run Ragtime", self.run_ragtime)
-        box.addWidget(self.run_button)
-
         section("Frames to merge")
         self.first_entry, self.last_entry = entries("First", "Last")
         self.first_entry.editingFinished.connect(self._draw_selection)
         self.last_entry.editingFinished.connect(self._draw_selection)
         self.selection_label = QLabel()
         box.addWidget(self.selection_label)
+        help_label = set_role(QLabel("Drag the green bars to select. The grey bars of the strip "
+                                     "above set the zoom. A click on a point shows its frame."), "hint")
+        help_label.setWordWrap(True)
+        box.addWidget(help_label)
         self.extract_button = button("Extract && Average Peak", self.extract_and_average)
         box.addWidget(self.extract_button)
 
@@ -208,7 +267,7 @@ class SAXSAnalysisApp(QMainWindow):
         return panel
 
     def _enable_buttons(self, enabled):
-        for b in (self.update_button, self.run_button, self.extract_button,
+        for b in (self.update_button, self.extract_button,
                   self.best_button, self.goto_button):
             b.setEnabled(enabled)
         i = self.current_index
@@ -380,7 +439,7 @@ class SAXSAnalysisApp(QMainWindow):
         self.result = result
         self._show_labels(message)
         self._enable_buttons(True)
-        self.tabs.show_result(result)
+        self.tabs.show_result(self._with_selection(result))
         self._draw_frame_marker()
         if result:
             self.save_timer.start()
@@ -413,24 +472,11 @@ class SAXSAnalysisApp(QMainWindow):
     # --- Analysis of the series ---
 
     def run_ragtime(self):
-        """Applies the Guinier range to every frame of the analysis range."""
+        """Applies the Guinier range to every frame."""
         guinier_range = self._typed_range()
         if guinier_range is None:
             return
-        try:
-            start = int(self.start_entry.text() or self.frames[0])
-            end = int(self.end_entry.text() or self.frames[-1])
-        except ValueError:
-            QMessageBox.warning(self, "Analysis range", "Start and End must be integers.")
-            return
-        indices = np.flatnonzero((self.frames >= start) & (self.frames <= end))
-        if not len(indices):
-            QMessageBox.warning(
-                self, "Analysis range",
-                f"No frame between {start} and {end} "
-                f"(data: {self.frames[0]}–{self.frames[-1]}).")
-            return
-
+        indices = np.arange(len(self.files_data))
         i0, rg, mw = np.zeros((3, len(indices)))      # 0 = no valid Guinier fit
         for k, index in enumerate(indices):
             try:
@@ -439,31 +485,66 @@ class SAXSAnalysisApp(QMainWindow):
                 continue
             i0[k], rg[k], mw[k] = r['fit'].i0, r['fit'].rg, r['mw']
         if not i0.any():
-            QMessageBox.warning(self, "Ragtime", "No Guinier fit was possible in this range.")
+            QMessageBox.warning(self, "Ragtime", "No Guinier fit was possible.")
             return
         self.batch = dict(index=indices, frame=self.frames[indices], i0=i0, rg=rg, mw=mw)
+        if self.view is None:
+            self.view = self._peak_view()
+        if self._selection() is None:
+            first, last = self._peak_top()
+            self.first_entry.setText(str(first))
+            self.last_entry.setText(str(last))
         self._show_ragtime()
+
+    def _peak_frames(self, fraction):
+        """First and last frames around the highest I(0) where I(0) stays above this fraction of it."""
+        b = self.batch
+        top = int(np.argmax(b['i0']))
+        above = b['i0'] >= fraction * b['i0'][top]
+        low = high = top
+        while low > 0 and above[low - 1]:
+            low -= 1
+        while high < len(above) - 1 and above[high + 1]:
+            high += 1
+        return b['frame'][low], b['frame'][high]
+
+    def _peak_view(self):
+        """Zoom shown at first: the peak, with as much again on each side."""
+        low, high = self._peak_frames(0.1)
+        width = max(high - low, 10)
+        frames = self.batch['frame']
+        return max(low - width, frames[0]), min(high + width, frames[-1])
+
+    def _peak_top(self):
+        """Selection proposed at first: the top of the peak, where I(0) is above half its maximum."""
+        return self._peak_frames(0.5)
 
     def _show_ragtime(self):
         """Draws and saves the results of the series."""
         self._draw_ragtime()
+        self._describe_selection()
+        self._show_selection_tab()
         self._save_ragtime()
-        # After saving: the fast-drawing mode of the selectors does not support SVG export
-        self.spans = [self._new_span(ax) for ax in self.ragtime_axes]
-        self._draw_selection()
+
+    def _shown(self):
+        """Mask of the frames inside the zoom."""
+        frames = self.batch['frame']
+        return (frames >= self.view[0]) & (frames <= self.view[1])
 
     def _draw_ragtime(self):
-        for span in self.spans:
-            span.disconnect_events()
-        self.spans, self.ragtime_axes, self.frame_markers = [], [], []
-
+        self.ragtime_axes, self.frame_markers, self.bars, self.shades = [], [], {}, []
+        self.main_axes = []
         b, fig = self.batch, self.ragtime_canvas.figure
         fig.clear()
+        shown = self._shown()
         with matplotlib.rc_context({'font.size': 9}):
-            axes = fig.subplots(2, 1, sharex=True)
+            grid = fig.add_gridspec(3, 1, height_ratios=[1.2, 4, 4])
+            top = fig.add_subplot(grid[1])
+            axes = self.main_axes = [top, fig.add_subplot(grid[2], sharex=top)]
             rg_ref = self.reference.rg
             q, i, _ = self.files_data[self.best_index][1].T
             mw_ref = mw_from_vc(q, i, self.reference.i0, rg_ref, self.limit.value)
+            i0_max = b['i0'][shown].max() if shown.any() else b['i0'].max()
             for ax, name, unit, values, reference in (
                     (axes[0], 'Rg', 'Å', b['rg'], rg_ref),
                     (axes[1], 'MW', 'kDa', b['mw'] / 1000, mw_ref / 1000)):
@@ -471,6 +552,7 @@ class SAXSAnalysisApp(QMainWindow):
                 ax.set_title(f"I(0) and {name} vs frame")
                 ax.set_ylabel('I(0)', color=DARK_RED)
                 ax.tick_params(axis='y', labelcolor=DARK_RED)
+                ax.set_ylim(min(0, b['i0'][shown].min() if shown.any() else 0), 1.08 * i0_max)
                 twin = ax.twinx()
                 fitted = values > 0
                 twin.plot(b['frame'][fitted], values[fitted], '.', ms=4, c=BLUE)
@@ -480,25 +562,166 @@ class SAXSAnalysisApp(QMainWindow):
                     twin.axhline(reference, c='grey', ls='--')
                     twin.set_ylim(0.8 * reference, 1.2 * reference)
                 self.ragtime_axes.append(twin)
+            top.tick_params(labelbottom=False)
             axes[1].set_xlabel('Frame')
-            axes[1].set_xlim(b['frame'][0] - 1, b['frame'][-1] + 1)
+            axes[1].set_xlim(self.view[0] - 0.5, self.view[1] + 0.5)
+
+            # Whole series, with the zoom
+            strip = self.strip_ax = fig.add_subplot(grid[0])
+            strip.plot(b['frame'], b['i0'], c=DARK_RED, lw=0.8)
+            strip.set_xlim(b['frame'][0] - 1, b['frame'][-1] + 1)
+            strip.set_yticks([])
+            strip.set_title('Whole series: the grey bars set the zoom', fontsize='medium')
+        self._draw_bars()
         self._draw_frame_marker()
+
+    # --- Bars: frames to merge (green) and zoom (grey) ---
+
+    BAR_STYLE = {'first': dict(c='#2e9e5b', lw=2), 'last': dict(c='#2e9e5b', lw=2),
+                 'low': dict(c='#555555', lw=2), 'high': dict(c='#555555', lw=2)}
+
+    def _bar_positions(self):
+        """x of each bar. The green bars are on the edges of the frames selected."""
+        positions = {'low': self.view[0] - 0.5, 'high': self.view[1] + 0.5}
+        selected = self._selection()
+        if selected:
+            positions.update(first=selected[0] - 0.5, last=selected[1] + 0.5)
+        return positions
+
+    def _draw_bars(self):
+        """Draws the bars and the shaded areas again at their positions."""
+        if self.strip_ax is None:
+            return
+        for artist in [line for lines in self.bars.values() for line in lines] + self.shades:
+            artist.remove()
+        self.bars, self.shades = {}, []
+        positions = self._bar_positions()
+        main_axes = self.main_axes
+        for name, x in positions.items():
+            places = [self.strip_ax] if name in ('low', 'high') else main_axes + [self.strip_ax]
+            self.bars[name] = [ax.axvline(x, zorder=5, **self.BAR_STYLE[name],
+                                          alpha=1 if ax is not self.strip_ax else 0.6)
+                               for ax in places]
+        if 'first' in positions:
+            for ax in main_axes + [self.strip_ax]:
+                self.shades.append(ax.axvspan(positions['first'], positions['last'],
+                                              color='#2e9e5b', alpha=0.15, lw=0))
+        # Outside the zoom, the strip is greyed
+        frames = self.batch['frame']
+        self.shades.append(self.strip_ax.axvspan(frames[0] - 1, positions['low'], color='grey', alpha=0.3, lw=0))
+        self.shades.append(self.strip_ax.axvspan(positions['high'], frames[-1] + 1, color='grey', alpha=0.3, lw=0))
+        self.ragtime_canvas.draw_idle()
+
+    def _area(self, event):
+        """'strip', 'main' or None: where the mouse is."""
+        if event.inaxes is None or self.strip_ax is None:
+            return None
+        return 'strip' if event.inaxes is self.strip_ax else 'main'
+
+    def _bar_near(self, event):
+        """Name of the bar within a few pixels of the mouse, or None."""
+        area = self._area(event)
+        if area is None:
+            return None
+        names = ('low', 'high') if area == 'strip' else ('first', 'last')
+        ax = event.inaxes
+        best, distance = None, 8.0             # pixels
+        for name in names:
+            if name in self.bars:
+                x = self.bars[name][0].get_xdata()[0]
+                d = abs(ax.transData.transform((x, 0))[0] - event.x)
+                if d < distance:
+                    best, distance = name, d
+        return best
+
+    def _snap(self, x):
+        """Frame of the series nearest to x."""
+        frames = self.batch['frame']
+        return int(frames[np.argmin(np.abs(frames - x))])
+
+    def _on_press(self, event):
+        if event.button != 1 or self._area(event) is None or self.batch is None:
+            return
+        self.drag = dict(bar=self._bar_near(event), x=event.x, y=event.y, moved=False)
+
+    def _on_motion(self, event):
+        self._show_cursor(event)
+        if self.drag is None:
+            near = self._bar_near(event) if self.batch is not None else None
+            if near:
+                self.ragtime_canvas.setCursor(Qt.SizeHorCursor)
+            else:
+                self.ragtime_canvas.unsetCursor()
+            return
+        if abs(event.x - self.drag['x']) + abs(event.y - self.drag['y']) > 3:
+            self.drag['moved'] = True
+        bar = self.drag['bar']
+        if bar is None or event.xdata is None or not self.drag['moved']:
+            return
+        if self._area(event) is None:
+            return
+        frame = self._snap(event.xdata)
+        if bar in ('first', 'last'):
+            first, last = self._selection() or (frame, frame)
+            first, last = (frame, last) if bar == 'first' else (first, frame)
+            if first > last:                     # the bars crossed
+                first, last = last, first
+                self.drag['bar'] = 'last' if bar == 'first' else 'first'
+            self.first_entry.setText(str(first))
+            self.last_entry.setText(str(last))
+            self._describe_selection()
+        else:
+            low, high = self.view
+            low, high = (frame, high) if bar == 'low' else (low, frame)
+            if low > high:
+                low, high = high, low
+                self.drag['bar'] = 'high' if bar == 'low' else 'low'
+            self.view = (low, high)
+        self._draw_bars()
+
+    def _on_release(self, event):
+        drag, self.drag = self.drag, None
+        if drag is None:
+            return
+        if drag['bar'] in ('low', 'high') and drag['moved']:
+            self._apply_zoom()
+        elif drag['bar'] in ('first', 'last') and drag['moved']:
+            self._show_selection_tab()
+        elif not drag['moved'] and event.xdata is not None:
+            if self._area(event) == 'main':
+                # A click away from the bars shows this frame
+                found = np.flatnonzero(self.frames == self._snap(event.xdata))
+                if len(found):
+                    self.show_index(int(found[0]))
+            elif self._area(event) == 'strip' and drag['bar'] is None:
+                # A click on the strip moves the zoom there, with the same width
+                half = (self.view[1] - self.view[0]) / 2
+                frames = self.batch['frame']
+                centre = min(max(event.xdata, frames[0] + half), frames[-1] - half)
+                self.view = (self._snap(centre - half), self._snap(centre + half))
+                self._apply_zoom()
+
+    def _apply_zoom(self):
+        """Draws the plots for the new zoom; they are saved when it stops changing."""
+        self._draw_ragtime()
+        self.series_save_timer.start()
 
     def _draw_frame_marker(self):
         """Vertical line on the frame shown on the left."""
         for line in self.frame_markers:
             line.remove()
         self.frame_markers = []
-        if self.current_index is not None:
+        if self.current_index is not None and self.strip_ax is not None:
             x = self.frames[self.current_index]
-            for ax in self.ragtime_axes:
+            for ax in self.ragtime_axes + [self.strip_ax]:
                 low, high = ax.get_xlim()
                 if low <= x <= high:
                     self.frame_markers.append(ax.axvline(x, c='grey', ls=':', lw=1.5))
         self.ragtime_canvas.draw_idle()
 
     def _save_ragtime(self):
-        if not self.output_path:
+        self.series_save_timer.stop()
+        if not self.output_path or self.batch is None:
             return
         fig, b = self.ragtime_canvas.figure, self.batch
         fig.savefig(os.path.join(self.output_path, "Ragtime_Analysis.png"), dpi=200)
@@ -509,26 +732,44 @@ class SAXSAnalysisApp(QMainWindow):
 
     # --- Selection of the frames to merge ---
 
-    def _new_span(self, ax):
-        span = SpanSelector(
-            ax, self._on_drag_end, 'horizontal', useblit=True, interactive=True,
-            drag_from_anywhere=True, onmove_callback=self._on_drag,
-            props=dict(facecolor='#2e9e5b', alpha=0.2),
-            handle_props=dict(color='#2e9e5b'))
-        span.set_visible(False)
-        return span
+    def _with_selection(self, result):
+        """Result of the frame shown, with the frames to merge for the Selection tab."""
+        return dict(result, selection=self._compared()) if result else None
 
-    def _on_drag(self, low, high):
-        """While dragging: the frame numbers follow the mouse."""
-        inside = self.frames[(self.frames >= low) & (self.frames <= high)]
-        if len(inside):
-            self.first_entry.setText(str(inside[0]))
-            self.last_entry.setText(str(inside[-1]))
-            self._describe_selection()
+    def _compared(self):
+        """The frames to merge as curves, calculated again only when something changed."""
+        selected, guinier_range = self._selection(), self._quiet_range()
+        key = (selected, guinier_range, self.limit.value)
+        if self.compared and self.compared['key'] == key:
+            return self.compared
+        self.compared = dict(key=key, curves=[], rejected=[], frames=selected,
+                             cmap=FRAME_COLORS)
+        if selected is None or guinier_range is None or not self.files_data:
+            return self.compared
+        indices = np.flatnonzero((self.frames >= selected[0]) & (self.frames <= selected[1]))
+        cmap, span = self.compared['cmap'], max(selected[1] - selected[0], 1)
+        for index in indices:
+            frame = self.frames[index]
+            name, data = self.files_data[index]
+            try:
+                fit = guinier_fit(*data.T, *guinier_range)
+            except ValueError:
+                self.compared['rejected'].append(str(frame))
+                continue
+            color = matplotlib.colors.to_hex(cmap((frame - selected[0]) / span))
+            self.compared['curves'].append(FrameCurve(name, data, fit, self.limit.value, color))
+        return self.compared
 
-    def _on_drag_end(self, low, high):
-        self._on_drag(low, high)
-        self._draw_selection()        # snaps to whole frames, on both plots
+    def _quiet_range(self):
+        """Typed Guinier range, or None without a message."""
+        try:
+            return int(self.qmin_entry.text()), int(self.qmax_entry.text())
+        except ValueError:
+            return None
+
+    def _show_selection_tab(self):
+        """Draws the Selection tab again (and the other tabs when they are shown)."""
+        self.tabs.show_result(self._with_selection(self.result))
 
     def _selection(self):
         """(first, last) from the two entries, or None."""
@@ -539,19 +780,16 @@ class SAXSAnalysisApp(QMainWindow):
         return (first, last) if first <= last else None
 
     def _draw_selection(self):
-        selected = self._selection()
-        for span in self.spans:
-            if selected:
-                span.extents = (selected[0] - 0.4, selected[1] + 0.4)
-            span.set_visible(selected is not None)
         self._describe_selection()
-        self.ragtime_canvas.draw_idle()
+        if self.batch is not None:
+            self._draw_bars()
+        self._show_selection_tab()
 
     def _describe_selection(self):
         """Number of selected frames, with their mean Rg and MW."""
         selected = self._selection()
         if not selected:
-            self.selection_label.setText("Drag on a right-hand plot to select")
+            self.selection_label.setText("Type First and Last")
             return
         n = np.count_nonzero((self.frames >= selected[0]) & (self.frames <= selected[1]))
         text = f"{n} frame(s)"
@@ -616,11 +854,10 @@ class SAXSAnalysisApp(QMainWindow):
     def reset(self):
         if self.save_timer.isActive():
             self._save_overview()
-        for span in self.spans:
-            span.disconnect_events()
-        self.spans = []
+        if self.series_save_timer.isActive():
+            self._save_ragtime()
         self._clear_data()
-        for entry in (self.qmin_entry, self.qmax_entry, self.start_entry, self.end_entry,
+        for entry in (self.qmin_entry, self.qmax_entry,
                       self.first_entry, self.last_entry, self.frame_entry):
             entry.clear()
         self.limit.clear()
@@ -636,6 +873,8 @@ class SAXSAnalysisApp(QMainWindow):
     def closeEvent(self, event):
         if self.save_timer.isActive():
             self._save_overview()
+        if self.series_save_timer.isActive():
+            self._save_ragtime()
         super().closeEvent(event)
 
 

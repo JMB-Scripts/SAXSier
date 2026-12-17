@@ -30,13 +30,13 @@ The suite is built with Python (3.10 to 3.13), PySide6, and Matplotlib, ensuring
 
 SAXSier v5 includes six specialized modules accessible via a central launcher:
 
-**1. Ragtime (v6.0) - SEC-SAXS Analysis**
+**1. Ragtime (v6.1) - SEC-SAXS Analysis**
 
 Designed for Size-Exclusion Chromatography coupled with SAXS.
 
 Unified Visualization: I(0) vs Rg and I(0) vs MW for the whole elution, and for each frame the Form Factor, Guinier fit, Normalized Kratky plot and Volume of Correlation, in a single window.
 
-Select the best region of the peak with the mouse, then average it and keep it for further analysis.
+A strip shows the whole elution: two bars zoom on the peak. Two other bars select the frames to merge, and the "Selection" tab compares them as SAXSting does, coloured from the first frame to the last, to see a drift along the peak before averaging.
 
 **2. Sexier (v8.1) - Detailed Structural Analysis**
 
@@ -77,6 +77,8 @@ Fits, shape, similarity and progress of the calculations at a glance. A summary 
 At the end of DAMMIN, the envelope of the refined model is written as a CCP4 map (`dam_ccp4.py`, beads smoothed at 12 Å, contour level giving the volume of the model). Opens the models and the envelope in PyMOL or ChimeraX. `dam_ccp4.py` can also be used alone: `python dam_ccp4.py model.cif`.
 
 **Needs ATSAS**, see below.
+
+All the plots can be zoomed and moved with the small toolbar above them.
 
 ⚙️ **Installation**
 

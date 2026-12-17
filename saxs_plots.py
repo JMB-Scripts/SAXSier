@@ -20,13 +20,13 @@ from saxs_common import (
 
 import numpy as np
 import matplotlib
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QTableWidgetItem, QTabWidget,
+    QComboBox, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QTableWidgetItem, QTabWidget, QVBoxLayout,
     QWidget,
 )
 
@@ -148,6 +148,16 @@ def cursor_text(event):
     return f"x = {event.xdata:.4g}   y = {event.ydata:.4g}" if event.inaxes else ""
 
 
+class Toolbar(NavigationToolbar2QT):
+    """Only the tools to move and zoom. The saved images always show the whole plot."""
+    toolitems = [item for item in NavigationToolbar2QT.toolitems
+                 if item[0] in ("Home", "Back", "Forward", "Pan", "Zoom")]
+
+    def __init__(self, canvas, parent):
+        super().__init__(canvas, parent, coordinates=False)
+        self.setIconSize(QSize(18, 18))
+
+
 class PlotTabs(QTabWidget):
     """Overview + one tab per plot. Only the visible tab is drawn."""
 
@@ -157,11 +167,19 @@ class PlotTabs(QTabWidget):
         self.plots = tabs or TABS
         self.result = None
         self.outdated = set()         # tabs to redraw when they are shown
-        self.canvases = []
+        self.canvases, self.toolbars = [], []
         for name, _, _ in self.plots:
             canvas = new_canvas(on_motion)
+            page = QWidget()
+            column = QVBoxLayout(page)
+            column.setContentsMargins(0, 0, 0, 0)
+            column.setSpacing(0)
+            toolbar = Toolbar(canvas, page)
+            column.addWidget(toolbar)
+            column.addWidget(canvas, stretch=1)
             self.canvases.append(canvas)
-            self.addTab(canvas, name)
+            self.toolbars.append(toolbar)
+            self.addTab(page, name)
         self.currentChanged.connect(self._draw_current)
 
     def show_result(self, result):
@@ -181,6 +199,7 @@ class PlotTabs(QTabWidget):
             if self.result:
                 draw(canvas.figure, self.result)
             canvas.draw()
+        self.toolbars[k].update()        # the zoom history of the old plot is forgotten
         self.outdated.discard(k)
 
     def save_overview(self, *paths):

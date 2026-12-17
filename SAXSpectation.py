@@ -30,14 +30,13 @@ import re
 from saxs_common import (
     BLUE, DARK_RED, UNITS, set_role, run_standalone, convert_unit, breakable, unique_names,
 )
-from saxs_plots import new_canvas, cursor_text, log_limits, NumberItem, color_icon, curve_colors
+from saxs_plots import Toolbar, new_canvas, cursor_text, log_limits, NumberItem, color_icon, curve_colors
 
 import numpy as np
 import matplotlib
-from matplotlib.backends.backend_qtagg import NavigationToolbar2QT
 from matplotlib.figure import Figure
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
@@ -193,12 +192,6 @@ def draw_fits(fig, fits, selected=None, shifted=False, log_q=False):
 # Main window
 ###############################################
 
-class Toolbar(NavigationToolbar2QT):
-    """Only the tools to move and zoom: "Save Graph" saves the figure."""
-    toolitems = [item for item in NavigationToolbar2QT.toolitems
-                 if item[0] in ("Home", "Back", "Forward", "Pan", "Zoom")]
-
-
 COLUMNS = ["File", "χ²", "χ² (file)", "Longest run", "p", "Points"]
 
 
@@ -222,8 +215,7 @@ class SAXSpectationApp(QMainWindow):
         layout.setContentsMargins(8, 8, 8, 8)
 
         self.canvas = new_canvas(self._show_cursor)
-        self.toolbar = Toolbar(self.canvas, self, coordinates=False)
-        self.toolbar.setIconSize(QSize(18, 18))
+        self.toolbar = Toolbar(self.canvas, self)
         plots = QWidget()
         column = QVBoxLayout(plots)
         column.setContentsMargins(0, 0, 0, 0)
