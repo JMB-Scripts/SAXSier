@@ -1,5 +1,5 @@
 """
-Dammif v1.1: ab initio models with DAMMIF, DAMAVER and DAMMIN (part of the SAXSier suite).
+Dammif v1.3: ab initio models with DAMMIF, DAMAVER and DAMMIN (part of the SAXSier suite).
 It replaces the scripts 01-Dammif-Start, 02-Dammif-Analysis and 03-Dammif-Damaver.
 
 WORKFLOW
@@ -7,15 +7,19 @@ WORKFLOW
    method is GNOM). The models already calculated from this file are shown again.
 2. "Start DAMMIF" adds models. Several are calculated at the same time; the others wait.
    10 models are a minimum, 20 are better.
-3. "Average and refine" superimposes and averages the checked models (DAMAVER), then refines
-   the average with DAMMIN: an average does not fit the data, the refined model does.
-   DAMAVER keeps every model it is given, but sorts them into clusters of similar shapes.
-   When a folder is opened, the models of the main cluster of its last average are checked.
-   "Main cluster only" and "Exclude outliers" check the models again; the boxes can be changed.
-4. Click on a row to see its fit and its shape. "Open in ..." shows it in PyMOL or ChimeraX,
+3. "Average" superimposes and averages the checked models with DAMAVER (a few seconds).
+   DAMAVER keeps every model it is given, but sorts them into clusters of similar shapes:
+   look at the similarity plot (Overview, or Similarity tab). "Main cluster only" and
+   "Exclude outliers" check the models again, the boxes can also be changed; then "Average"
+   again. When a folder is opened, the
+   models of the main cluster of its last average are checked.
+4. "Refine" refines the average shown with DAMMIN (several minutes): an average does not fit
+   the data, the refined model does. At the end, the envelope of the refined model is made.
+5. Click on a row to see its fit and its shape. "Open in ..." shows it in PyMOL or ChimeraX,
    with the envelope of the refined model (CCP4 map, see dam_ccp4.py).
 
-FILES, in <name>_Dammif next to the .out file
+FILES, in SAXSier/<subtraction>/4-Dammif/<name>/ (see saxs_common, "Output folders"); a P(r)
+file with the same name but another content gets <name>-v2, -v3...
 - <name>.out      : copy of the P(r) file
 - 01, 02...       : one folder per model (01-1.cif = model, 01.fir = fit to the data)
 - Damaver-4models : average of 4 models (-v2, -v3... for the next ones; the models used are
@@ -23,7 +27,9 @@ FILES, in <name>_Dammif next to the .out file
                     damaver-global-damaver.cif = volume occupied by all the models, damaver-global-damfilt.cif = most occupied part,
                     man-1.cif = model refined by DAMMIN, man.fir = its fit,
                     man-1.ccp4 = its envelope (beads smoothed at 12 A)
-The folders made by the old scripts are recognised: new models are added to them.
+- report/         : Dammif-report.txt/.png/.svg
+The folders made by the old scripts and by Dammif v1.1 (<name>_Dammif next to the .out file)
+are recognised: new models are added to them.
 
 METHODS
 - chi2 compares the model with the experimental data (.fir file). Good models all have nearly the
@@ -50,7 +56,10 @@ from collections import Counter
 from itertools import count
 from pathlib import Path
 
-from saxs_common import BLUE, DARK_RED, set_role, run_standalone, breakable, UNIT_AUTO
+from saxs_common import (
+    BLUE, DARK_RED, set_role, run_standalone, breakable, UNIT_AUTO,
+    DAMMIF, step_folder, versioned, report_folder,
+)
 from saxs_plots import PlotTabs, NumberItem, color_icon, cursor_text, curve_colors, log_limits
 from saxs_atsas import AtsasError, external_env, find_atsas, read_gnom
 from SAXSpectation import FitFile
@@ -239,13 +248,16 @@ def _same_content(a, b):
 
 def work_folder(out):
     """
-    Folder of the models of this P(r) file: <name>_Dammif, which may not exist yet.
-    A file changed since the last calculation gets a new folder: models made from different
-    P(r) must not be averaged together.
+    Folder of the models of this P(r) file: SAXSier/<subtraction>/4-Dammif/<name>, which may not
+    exist yet. A file changed since the last calculation gets a new folder (-v2...): models made
+    from different P(r) must not be averaged together.
     """
     folder, name = os.path.split(out)
     stem = os.path.splitext(name)[0]
-    if re.fullmatch(re.escape(stem) + r"_Dammif(-v\d+)?", os.path.basename(folder)):
+    here = os.path.basename(folder)
+    # The copy of the P(r) file, in its folder of models
+    if re.fullmatch(re.escape(stem) + r"_Dammif(-v\d+)?", here) or (
+            re.fullmatch(re.escape(stem) + r"(-v\d+)?", here) and DAMMIF in folder.split(os.sep)):
         return folder
     # Folder made by the old scripts, with the models next to the P(r) file
     for run in _run_folders(folder):
@@ -255,11 +267,19 @@ def work_folder(out):
             continue
         if re.split(r"[\\/]", source)[-1] == name:
             return folder
+
+    def same_file(candidate):
+        copy = os.path.join(candidate, name)
+        return os.path.exists(copy) and _same_content(out, copy)
+
+    # Folder made by Dammif v1.1, next to the P(r) file
     for k in count(1):
         candidate = os.path.join(folder, f"{stem}_Dammif" + (f"-v{k}" if k > 1 else ""))
-        copy = os.path.join(candidate, name)
-        if not os.path.exists(candidate) or (os.path.exists(copy) and _same_content(out, copy)):
+        if not os.path.exists(candidate):
+            break
+        if same_file(candidate):
             return candidate
+    return versioned(step_folder(out, DAMMIF, stem, series=stem), reuse=same_file)
 
 
 def list_entries(folder):
@@ -322,19 +342,24 @@ class DammifThread(QThread):
 
 
 class DamaverThread(QThread):
-    """DAMAVER on the chosen models, DAMMIN from their average, then the envelope of the refined model."""
+    """
+    DAMAVER on the chosen models (a new average folder), or, with refine=True, DAMMIN from an
+    existing average, then the envelope of the refined model.
+    """
     phase = Signal(str)          # "DAMAVER", "DAMMIN" or "MAP"
 
-    def __init__(self, folder, out_name, name, models, method, symmetry):
+    def __init__(self, folder, out_name, name, models=(), method="", symmetry="P1", refine=False):
         super().__init__()
         self.folder, self.out_name, self.name, self.models = folder, out_name, name, models
-        self.method, self.symmetry = method, symmetry
+        self.method, self.symmetry, self.refine = method, symmetry, refine
         self.abort = threading.Event()
         self.error = ""
 
     def run(self):
         path = os.path.join(self.folder, self.name)
-        averaged = False
+        if self.refine:
+            self._refine(path)
+            return
         try:
             os.mkdir(path)
         except OSError as e:
@@ -344,22 +369,24 @@ class DamaverThread(QThread):
             files = [f"{m}-1.cif" for m in self.models]
             for model, file in zip(self.models, files):
                 shutil.copyfile(os.path.join(self.folder, model, file), os.path.join(path, file))
-            atsas = find_atsas()
             self.phase.emit("DAMAVER")
-            atsas.run("damaver", f"--method={self.method}", *files, cwd=path, abort=self.abort)
-            averaged = True
-            self.phase.emit("DAMMIN")
-            atsas.run("dammin", f"../{self.out_name}", "--mo=S", f"--sy={self.symmetry}", "--lo=man",
-                      "--svfile=damaver-global-damstart.cif", cwd=path, abort=self.abort)
+            find_atsas().run("damaver", f"--method={self.method}", *files, cwd=path, abort=self.abort)
         except (AtsasError, OSError) as e:
             if not self.abort.is_set():
-                self.error = ("DAMMIN: " if averaged else "DAMAVER: ") + _last_line(e)
-            if not averaged:
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                # The average is kept, without the files of the unfinished refinement
-                for file in glob.glob(os.path.join(glob.escape(path), "man*")):
-                    os.remove(file)
+                self.error = "DAMAVER: " + _last_line(e)
+            shutil.rmtree(path, ignore_errors=True)
+
+    def _refine(self, path):
+        try:
+            self.phase.emit("DAMMIN")
+            find_atsas().run("dammin", f"../{self.out_name}", "--mo=S", f"--sy={self.symmetry}", "--lo=man",
+                             "--svfile=damaver-global-damstart.cif", cwd=path, abort=self.abort)
+        except (AtsasError, OSError) as e:
+            if not self.abort.is_set():
+                self.error = "DAMMIN: " + _last_line(e)
+            # The average is kept, without the files of the unfinished refinement
+            for file in glob.glob(os.path.join(glob.escape(path), "man*")):
+                os.remove(file)
             return
         self.phase.emit("MAP")
         try:
@@ -371,17 +398,18 @@ class DamaverThread(QThread):
 
 def envelope_map(folder):
     """
-    (path, contour level) of the envelope of the refined model, man-1.ccp4, made if missing.
-    The level gives the envelope the volume of the model. None if the module gemmi is missing.
+    (path, contour level) of the envelope of the refined model, man-1.ccp4.
+    The level is the highest one whose envelope holds every bead entirely (see dam_ccp4).
+    None if the module gemmi is missing.
     """
     try:
         import dam_ccp4
     except ImportError:
         return None
     cif, path = os.path.join(folder, "man-1.cif"), os.path.join(folder, "man-1.ccp4")
-    if not os.path.exists(path) or os.path.getmtime(path) < os.path.getmtime(cif):
-        dam_ccp4.structure_to_ccp4(Path(cif), Path(path), resolution=MAP_RESOLUTION)
-    return path, dam_ccp4.contour_level(path, BeadModel(cif).value('Total excluded DAM volume'))
+    # Made again each time (less than a second): a map of an older version is replaced
+    dam_ccp4.structure_to_ccp4(Path(cif), Path(path), resolution=MAP_RESOLUTION)
+    return path, dam_ccp4.enclosing_level(path, cif, BeadModel(cif).radius)
 
 
 ###############################################
@@ -628,15 +656,15 @@ def viewer_script(viewer, entry):
         path = path.replace(os.sep, "/")
         if look == "map":
             level = radius            # contour level of the map, or None
+            # Mesh: the beads stay visible inside. PyMOL normalizes CCP4 maps when it loads
+            # them (levels in sigma): switched off, so that the level is the value of the map.
             if viewer == "PyMOL":
-                lines += [f"cmd.load({path!r}, {name!r})",
-                          f"isosurface {name}_surface, {name}" + (f", {level:.5g}" if level else ""),
-                          f"color grey70, {name}_surface", f"set transparency, 0.5, {name}_surface",
-                          f"disable {name}"]
+                lines += ["set normalize_ccp4_maps, 0", f"cmd.load({path!r}, {name!r})",
+                          f"isomesh {name}_mesh, {name}" + (f", {level:.5g}" if level else ""),
+                          f"color grey70, {name}_mesh", f"disable {name}"]
             else:
                 lines += [f'open "{path}" name {name}',
-                          f"volume #{k} style surface color lightgray transparency 0.5"
-                          + (f" level {level:.5g}" if level else "")]
+                          f"volume #{k} style mesh color lightgray" + (f" level {level:.5g}" if level else "")]
         elif viewer == "PyMOL":
             # The PyMOL commands split their arguments at the commas: python form for the path
             lines += [f"cmd.load({path!r}, {name!r})", f"hide everything, {name}",
@@ -664,7 +692,7 @@ COLUMNS = ["Model", "State", "χ²", "Dmax (Å)", "Rg (Å)", "Volume (Å³)", "S
 class DammifApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("JMB-Scripts: Dammif v1.1, ab initio models")
+        self.setWindowTitle("JMB-Scripts: Dammif v1.3, ab initio models")
         self.setAcceptDrops(True)
         self.out = self.folder = self.gnom = None
         self.entries = []
@@ -778,8 +806,9 @@ class DammifApp(QMainWindow):
         box.addWidget(self.start_button)
 
         box.addSpacing(8)
-        box.addWidget(QLabel("<b>2. Average and refine</b>"))
-        hint().setText("The checked models are averaged (DAMAVER), then the average is refined (DAMMIN).")
+        box.addWidget(QLabel("<b>2. Average (DAMAVER)</b>"))
+        hint().setText("The checked models are superimposed and averaged in a few seconds. Look at the "
+                       "similarity plot, uncheck models if needed, and average again.")
         self.main_button = button("Main cluster only", self._check_main_cluster)
         self.main_button.setToolTip("Checks the models of the largest cluster of the average shown")
         self.outliers_button = button("Exclude outliers", self._check_without_outliers)
@@ -788,8 +817,15 @@ class DammifApp(QMainWindow):
         add_row(self.main_button, self.outliers_button)
         self.selection_label = hint()
         self.method_combo = menu("Compare with:", METHODS)
-        self.average_button = button("Average and refine", self._start_damaver)
+        self.average_button = button("Average", self._start_damaver)
         box.addWidget(self.average_button)
+
+        box.addSpacing(8)
+        box.addWidget(QLabel("<b>3. Refine (DAMMIN)</b>"))
+        hint().setText("The average shown is refined against the data (several minutes): "
+                       "an average does not fit the data, the refined model does.")
+        self.refine_button = button("Refine", self._start_dammin)
+        box.addWidget(self.refine_button)
 
         box.addSpacing(8)
         self.status_label = hint()
@@ -797,7 +833,7 @@ class DammifApp(QMainWindow):
         box.addWidget(self.stop_button)
 
         box.addSpacing(8)
-        box.addWidget(QLabel("<b>3. Output (selected row)</b>"))
+        box.addWidget(QLabel("<b>4. Output (selected row)</b>"))
         self.viewer_buttons = {v: button(f"Open in {v}", lambda v=v: self._open_viewer(v)) for v in self.viewers}
         for b in self.viewer_buttons.values():
             box.addWidget(b)
@@ -975,8 +1011,27 @@ class DammifApp(QMainWindow):
         self._start(thread, self._on_damaver_finished)
         self._select(self.refining)
 
-    PHASES = {"DAMAVER": "1/2 DAMAVER: superimposing the models...",
-              "DAMMIN": "2/2 DAMMIN: refining the average...",
+    def _refinable(self):
+        """The average shown, if it can be refined: finished and not refined yet."""
+        average = self._shown_average()
+        return average if average and average.state == DONE and average.message == "average" else None
+
+    def _start_dammin(self):
+        average = self._refinable()
+        if average is None or not self._atsas_ready():
+            return
+        symmetries = [e.symmetry for e in self._models() if e.name in average.similarity.names and e.symmetry]
+        thread = DamaverThread(self.folder, os.path.basename(self.out), average.name,
+                               symmetry=symmetries[0] if symmetries else "P1", refine=True)
+        thread.phase.connect(self._on_phase)
+        self.refining = average
+        average.state, average.message = RUNNING, "refining"
+        self.selection_label.setText("")
+        self._start(thread, self._on_damaver_finished)
+        self._select(average)
+
+    PHASES = {"DAMAVER": "DAMAVER: superimposing the models...",
+              "DAMMIN": "DAMMIN: refining the average...",
               "MAP": "Envelope map..."}
 
     def _on_phase(self, phase):
@@ -1004,7 +1059,9 @@ class DammifApp(QMainWindow):
                 entry.load()
             except (OSError, ValueError) as e:
                 thread.error = thread.error or str(e)
-        if entry.state != DONE:
+                if thread.refine:          # the average stays in the table, with the reason
+                    entry.state, entry.message = FAILED, str(e)
+        if entry.state not in (DONE, FAILED):
             self.entries.remove(entry)
         self._on_finished()
         if entry.state == DONE:
@@ -1189,7 +1246,10 @@ class DammifApp(QMainWindow):
         self.start_button.setEnabled(bool(self.out) and not busy)
         n = len(self._checked())
         self.average_button.setEnabled(n >= 2 and not busy)
-        self.average_button.setText(f"Average and refine {n} models" if n >= 2 else "Average and refine")
+        self.average_button.setText(f"Average {n} models" if n >= 2 else "Average")
+        refinable = self._refinable()
+        self.refine_button.setEnabled(refinable is not None and not busy)
+        self.refine_button.setText(f"Refine {refinable.name}" if refinable else "Refine")
         for b in (self.main_button, self.outliers_button):
             b.setEnabled(not busy and self._shown_average() is not None)
         self.stop_button.setVisible(busy)
@@ -1224,7 +1284,7 @@ class DammifApp(QMainWindow):
 
     def _save_report(self):
         """Table (text) and overview (PNG and SVG) in the folder of the models."""
-        base = os.path.join(self.folder, "Dammif-report")
+        base = os.path.join(self.folder, "report", "Dammif-report")
         d = self.gnom['details']
         lines = [f"P(r) file: {os.path.basename(self.out)}   Dmax {d['dmax']:.1f} A   Rg {d['rg']:.2f} A", "",
                  "\t".join(self.table.horizontalHeaderItem(c).text() for c in range(len(COLUMNS)))]
@@ -1232,6 +1292,7 @@ class DammifApp(QMainWindow):
             lines.append("\t".join(self.table.item(row, c).text() for c in range(len(COLUMNS))))
         fig = Figure(figsize=(12, 8.5), layout='constrained')
         try:
+            report_folder(self.folder)
             with open(base + ".txt", 'w', encoding='utf-8') as f:
                 f.write("\n".join(lines) + "\n")
             with matplotlib.rc_context({'font.size': 9}):
@@ -1241,7 +1302,7 @@ class DammifApp(QMainWindow):
         except OSError as e:
             QMessageBox.critical(self, "Save Error", str(e))
             return
-        self.saved_label.setText("Saved: Dammif-report (.txt, .png, .svg)")
+        self.saved_label.setText("Saved: report/Dammif-report (.txt, .png, .svg)")
 
     def _confirm_stop(self):
         """True if nothing is running, or if the user accepts to stop it."""

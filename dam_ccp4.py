@@ -64,16 +64,18 @@ EXEMPLES D'UTILISATION
     2. Convertir tout un dossier avec un lissage doux (16 Å) :
        python dam_ccp4.py ./dossier_dammif/ -r 16.0 -o ./cartes_ccp4/
 
-    3. Visualisation dans PyMOL (le niveau qui donne le volume du modèle est
-       affiché par le script, voir contour_level) :
+    3. Visualisation dans PyMOL (le niveau qui enveloppe toutes les billes est
+       affiché par le script, voir enclosing_level). PyMOL normalise les cartes
+       CCP4 à leur chargement (niveaux en sigma) : le désactiver d'abord pour
+       utiliser ce niveau.
+       set normalize_ccp4_maps, 0
        load 01-1.cif
        load 01-1.ccp4
-       isosurface enveloppe, 01-1, <niveau>
-       set transparency, 0.4, enveloppe
+       isomesh enveloppe, 01-1, <niveau>
 
 DANS SAXSIER
     Dammif crée man-1.ccp4 à la fin de DAMMIN (12 Å) et l'ouvre dans PyMOL ou
-    ChimeraX, au niveau qui donne à l'enveloppe le volume du modèle DAMMIN.
+    ChimeraX en maillage (mesh), au niveau qui enveloppe toutes les billes.
 ================================================================================
 """
 
@@ -104,6 +106,10 @@ def structure_to_ccp4(
     # On s'assure que la marge est au moins égale à 1.5x la résolution demandée
     effective_margin = max(margin, 1.5 * resolution)
     box = st.calculate_box(margin=effective_margin)
+    # Le coin de la boîte tombe sur un nœud de la grille : l'origine écrite dans l'en-tête
+    # (NXSTART... en nombre de pas) place alors la carte exactement sur les billes
+    box.minimum = gemmi.Position(*(math.floor(v / spacing) * spacing
+                                   for v in (box.minimum.x, box.minimum.y, box.minimum.z)))
     size = box.get_size()
 
     # Dimensions de grille arrondies au pas demandé (multiples pairs favorables à la FFT)
@@ -200,6 +206,41 @@ def contour_level(map_path, volume):
     return float(values[n - 1])
 
 
+def enclosing_level(map_path, struct_path, radius=None):
+    """Niveau le plus haut dont l'enveloppe contient toutes les billes entières.
+
+    La carte est lue aux 6 points extrêmes de chaque bille (centre ± rayon selon x, y, z) :
+    le niveau est la plus petite de ces valeurs. L'enveloppe suit ainsi le modèle au plus
+    près sans couper de bille. radius : rayon des billes, lu dans le fichier s'il manque.
+    """
+    ccp4 = gemmi.read_ccp4_map(str(map_path))
+    ccp4.setup(0.0)                      # positions en Å, origine de l'en-tête comprise
+    grid = ccp4.grid
+    if radius is None:
+        radius = bead_radius(struct_path) or 0.0
+    st = gemmi.read_structure(str(struct_path))
+    directions = np.vstack([np.eye(3), -np.eye(3)]) * radius
+    level = None
+    for atom in (a for model in st for chain in model for res in chain for a in res):
+        centre = np.array([atom.pos.x, atom.pos.y, atom.pos.z])
+        for d in directions:
+            value = grid.interpolate_value(gemmi.Position(*(centre + d)))
+            level = value if level is None else min(level, value)
+    return level
+
+
+def bead_radius(struct_path):
+    """Rayon des billes écrit par DAMMIF/DAMMIN dans l'en-tête du modèle, ou None."""
+    with open(struct_path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if "Dummy atom radius" in line:
+                try:
+                    return float(line.split()[-1])
+                except ValueError:
+                    return None
+    return None
+
+
 def volume_of_model(struct_path):
     """Volume exclu écrit par DAMMIF/DAMMIN dans l'en-tête du modèle, ou None."""
     with open(struct_path, encoding="utf-8", errors="replace") as f:
@@ -291,9 +332,9 @@ def main():
             spacing=args.spacing,
             margin=args.margin,
         )
-        level = contour_level(out_file, volume_of_model(struct_file))
+        level = enclosing_level(out_file, struct_file)
         if level is not None:
-            print(f"     niveau donnant le volume du modèle : {level:.4g}")
+            print(f"     niveau qui enveloppe toutes les billes : {level:.4g}")
 
 
 if __name__ == "__main__":

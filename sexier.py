@@ -1,5 +1,5 @@
 """
-Sexier v8.1: complete analysis of one SAXS profile (part of the SAXSier suite).
+Sexier v8.2: complete analysis of one SAXS profile (part of the SAXSier suite).
 
 WORKFLOW
 1. "Browse File": the Guinier region is found automatically and everything is plotted.
@@ -14,6 +14,7 @@ WORKFLOW
    - GNOM (needs ATSAS) also uses the Dmax you type. If the box is empty, DATGNOM finds a
      value and writes it in the box. The data stop at 8/Rg, as DATGNOM does.
    The results of both methods are kept: use the menu to go from one to the other.
+5. After GNOM, "Open in Dammif" opens its .out file in Dammif, to calculate ab initio models.
 
 CONVENTIONS
 - q is in A^-1. A file in nm^-1 is converted: see "q unit in file".
@@ -27,10 +28,13 @@ METHODS
   comes from the evidence curve (an imposed Dmax has none)
 - P(r), GNOM: programs of ATSAS, see saxs_atsas.py. Total estimate: 1 is the best score
 
-OUTPUT, saved automatically in <file>_Sexier_out/
-- _Guinier_Graphs.png/.svg, _01_Rg, _02_Norm-Kratky, _03_VC, _04_VC_integral, _05_Summary
-- after BIFT: _BIFT_Graphs.png/.svg, _pr, _06_BIFT_fit, _07_BIFT_Dmax (evidence curve)
-- after GNOM: _GNOM_Graphs.png/.svg, _GNOM_pr, _06_GNOM_fit, _GNOM.out (input file of DAMMIF)
+OUTPUT, saved automatically in SAXSier/<subtraction>/3-Sexier/<file>/ (see saxs_common,
+"Output folders"; a file that does not come from SAXSier/ gets SAXSier/<file>/3-Sexier/<file>/)
+- <file>_GNOM.out after GNOM: input file of Dammif
+- report/: parameters.txt, and the names below, all starting with <file>:
+  _Guinier_Graphs.png/.svg, _01_Rg, _02_Norm-Kratky, _03_VC, _04_VC_integral, _05_Summary
+  after BIFT: _BIFT_Graphs.png/.svg, _pr, _06_BIFT_fit, _07_BIFT_Dmax (evidence curve)
+  after GNOM: _GNOM_Graphs.png/.svg, _GNOM_pr, _06_GNOM_fit
 """
 import os
 import threading
@@ -38,6 +42,7 @@ import threading
 from saxs_common import (
     BLUE, DARK_RED, UNITS, set_role, run_standalone, read_dat, convert_unit,
     guinier_fit, find_guinier_region, mw_from_vc, porod, vc_integral,
+    SEXIER, step_folder, report_folder, write_parameters, open_window,
 )
 from saxs_plots import PlotTabs, MwLimitRow, new_canvas, cursor_text, log_limits
 from saxs_atsas import AtsasError, find_atsas, run_gnom
@@ -264,6 +269,9 @@ class MainWindow(QMainWindow):
         self.pr_button = button("Run BIFT", self._run_pr)
         box.addWidget(self.pr_button)
         self.pr_label = label()
+        self.dammif_button = set_role(button("Open in Dammif", self._open_in_dammif), "secondary")
+        self.dammif_button.setToolTip("Opens the GNOM .out file in Dammif (after GNOM)")
+        box.addWidget(self.dammif_button)
 
         box.addStretch()
         self.log_q_checkbox = QCheckBox("Form Factor: log(I) vs log(q)")
@@ -293,12 +301,13 @@ class MainWindow(QMainWindow):
         try:
             raw = read_dat(path)
             prefix = os.path.splitext(os.path.basename(path))[0]
-            output_dir = os.path.join(os.path.dirname(path), f"{prefix}_Sexier_out")
-            os.makedirs(output_dir, exist_ok=True)
+            output_dir = step_folder(path, SEXIER, prefix, series=prefix)
+            report_folder(output_dir)
         except (OSError, ValueError) as e:
             QMessageBox.critical(self, "Error", str(e))
             return
         self.raw, self.prefix, self.output_dir = raw, prefix, output_dir
+        self.input_path = os.path.abspath(path)
         self.file_label.setText(prefix.replace('_', '_​'))   # lets long names wrap
         self._enable_buttons(True)
         self._convert_and_analyse()
@@ -539,6 +548,7 @@ class MainWindow(QMainWindow):
                 self.dmax_entry.setText(f"{result['details']['dmax']:.1f}")
             self._show_pr()
             self._save_pr()
+            self._enable_dammif()
 
     def _on_pr_failed(self, message):
         if self._is_current():
@@ -610,7 +620,12 @@ class MainWindow(QMainWindow):
     # --- Saving ---
 
     def _path(self, suffix):
-        return os.path.join(self.output_dir, self.prefix + suffix)
+        """A file of report/."""
+        return os.path.join(self.output_dir, "report", self.prefix + suffix)
+
+    def _out_path(self, method):
+        """The P(r) file, at the top of the folder: it is the input of Dammif."""
+        return os.path.join(self.output_dir, f"{self.prefix}_{method}.out")
 
     def _save_guinier(self):
         """Saves the plots, the curves and the summary."""
@@ -630,8 +645,23 @@ class MainWindow(QMainWindow):
             np.savetxt(self._path("_04_VC_integral.txt"), np.c_[q, vc_integral(q, i)],
                        header="q\tCumulative_Integral")
             self._save_summary()
+            self._save_parameters()
         except OSError as e:
             QMessageBox.critical(self, "Save Error", str(e))
+
+    def _save_parameters(self):
+        r = self.result
+        rows = [("Input", self.input_path), ("q unit in file", self.unit_combo.currentText())]
+        if r:
+            fit = r['fit']
+            rows += [("Guinier range (indices)", f"{fit.imin}-{fit.imax}"),
+                     ("Guinier q range (A^-1)", f"{fit.q[0]:.4f}-{fit.q[-1]:.4f}"),
+                     ("MW up to q", f"{r['q_limit']:.3f} ({self.limit.combo.currentText()})")]
+        for method, result in self.pr_results.items():
+            d = result['details']
+            rows += [(f"{method} q range (A^-1)", f"{d['qmin']:.4f}-{d['qmax']:.4f}"),
+                     (f"{method} Dmax (A)", f"{d['dmax']:.1f}" + (" imposed" if result.get('imposed') else ""))]
+        write_parameters(self.output_dir, "Sexier v8.2", rows)
 
     def _save_summary(self):
         """The summary is always written completely: Guinier, MW, and P(r) if available."""
@@ -676,9 +706,10 @@ class MainWindow(QMainWindow):
                 np.savetxt(self._path("_07_BIFT_Dmax.txt"), np.c_[b['profile']['dmax'], b['profile']['evidence']],
                            header="Dmax\tevidence (0 = best)", fmt="%.4f")
             if 'out' in b:
-                with open(self._path(f"_{method}.out"), 'w', encoding='utf-8') as f:
+                with open(self._out_path(method), 'w', encoding='utf-8') as f:
                     f.write(b['out'])
             self._save_summary()
+            self._save_parameters()
         except OSError as e:
             QMessageBox.critical(self, "Save Error", str(e))
 
@@ -687,6 +718,15 @@ class MainWindow(QMainWindow):
     def _enable_buttons(self, enabled):
         for b in (self.process_button, self.auto_button, self.pr_button):
             b.setEnabled(enabled)
+        self._enable_dammif()
+
+    def _enable_dammif(self):
+        self.dammif_button.setEnabled(self.output_dir is not None
+                                      and os.path.exists(self._out_path("GNOM")))
+
+    def _open_in_dammif(self):
+        from dammif import DammifApp
+        open_window(DammifApp).open_out(self._out_path("GNOM"))
 
     def _reset(self):
         if self.save_timer.isActive():

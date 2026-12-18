@@ -1,5 +1,5 @@
 """
-SubMe v4.0: buffer subtraction for a SEC-SAXS series (part of the SAXSier suite).
+SubMe v5.0: buffer subtraction for a SEC-SAXS series (part of the SAXSier suite).
 
 WORKFLOW
 1. Select the folder of .dat files. The peak is detected and the buffer zones are placed
@@ -11,21 +11,22 @@ WORKFLOW
 3. In "Average" and "Manual BL", change a zone on the upper plot: drag one of its edges, or
    drag its middle to move it. The frame numbers can also be typed, or changed with the arrows.
    Each tab keeps its own zones, which are first those of "Auto BL".
-4. "Subtract & Save" writes the subtracted files.
+4. "Subtract & Save" writes the subtracted files. "Open in Ragtime" then opens them in Ragtime.
 
-PLOTS
-- Above: integral of each raw frame, zoomed on the buffer, with the zones and the baseline.
-  The baseline must follow the buffer under the peak.
-- Lower left: integral after subtraction. It must be zero on both sides of the peak.
-- Lower middle: buffer of each zone, and the mean of the top of the peak after subtraction.
-- Lower right: Vc integral (running integral of q.I(q)) of the top of the peak. For a folded
-  protein it nearly reaches a plateau. If it keeps rising, the buffer is probably
-  under-subtracted; if it goes down, it is over-subtracted. A baseline that is slightly too
-  high also gives a flatter curve: the flattest one is not always the best, the signal must
-  also be zero on both sides of the peak. A flexible protein has no real plateau.
-  The grey curve is the result of "Auto BL", for comparison.
-- Rg and MW of the top of the peak: automatic Guinier region, Vc up to q = 0.3 and Porod
-  volume, calculated as in Ragtime and Sexier. They are a guide to compare baselines.
+PLOTS, laid out as in Ragtime
+- Left: the mean of the top of the peak after subtraction, as in Ragtime and Sexier: form factor,
+  automatic Guinier fit, normalized Kratky plot and Vc. In the Vc plot, the Vc integral (running
+  integral of q.I(q)) nearly reaches a plateau for a folded protein. If it keeps rising, the
+  buffer is probably under-subtracted; if it goes down, it is over-subtracted. A baseline that is
+  slightly too high also gives a flatter curve: the flattest one is not always the best, the
+  signal must also be zero on both sides of the peak. A flexible protein has no real plateau.
+  The grey curve is the integral given by "Auto BL", for comparison.
+  "Buffer" tab: the buffer of each zone, and the top of the peak after subtraction.
+- Middle: the settings, and the key values (Rg, I(0), MW of the top of the peak, drift of the
+  buffer, rise of the Vc integral). They are a guide to compare baselines.
+- Right: integral of each raw frame, zoomed on the buffer, with the zones and the baseline
+  (the baseline must follow the buffer under the peak); below, the integral after subtraction.
+  It must be zero on both sides of the peak.
 
 CONVENTIONS
 - Frame numbers are those of the file names, as in Ragtime.
@@ -39,20 +40,25 @@ METHODS
 - Automatic zones: the 50 frames closest to the peak, on each side, that are as stable as the
   noise (a bubble or a small peak is avoided).
 
-OUTPUT, next to the data folder
-- one folder per method: SUB-Avg/, SUB-Auto-BL/, SUB-Man-BL/. It holds the subtracted files,
-  SubMe_Graph.png and SubMe_Parameters.txt (zones used). Saving again with the same method
-  replaces the files.
-- Buffer/buffer-av-<zone>.dat ("Average" only)
+OUTPUT, in SAXSier/ next to the data folder (see saxs_common, "Output folders")
+- one folder per subtraction: Avg/, Auto-BL/, Man-BL/. Other zones give a new one (Man-BL-v2,
+  -v3...); the same zones replace the files. The next steps (Ragtime, Sexier, Dammif) write in it.
+- <subtraction>/1-SubMe/: the subtracted files (SUB_..., SUB_bl_...) and, for "Average", the
+  buffer: buffer-av-<zone>.dat
+- <subtraction>/1-SubMe/report/: SubMe_Overview.png (plots of the top of the peak),
+  SubMe_Integrals.png, SubMe_Integrals.txt (frame, raw integral, baseline, subtracted integral),
+  SubMe_Top_of_peak.txt (q, I, error), parameters.txt (data, zones, key values)
 """
 import os
+import re
 import threading
 
 from saxs_common import (
     BLUE, DARK_RED, UNITS, set_role, run_standalone, convert_unit, FileLoadingThread,
-    sort_frames, breakable, vc_integral, find_guinier_region, guinier_fit, mw_from_vc, porod,
+    sort_frames, breakable, SUBME, saxsier_root, versioned, report_folder, write_parameters,
+    read_parameters, open_window, vc_integral, find_guinier_region, guinier_fit, mw_from_vc, porod,
 )
-from saxs_plots import new_canvas, cursor_text, log_limits
+from saxs_plots import PlotTabs, TABS, new_canvas, cursor_text, log_limits
 
 import numpy as np
 import matplotlib
@@ -72,11 +78,11 @@ from PySide6.QtWidgets import (
 # Tabs, in this order: name, output folder, names of the zones, explanation
 AVERAGE, AUTO, MANUAL = range(3)
 METHODS = [
-    ("Average", "SUB-Avg", ("Buffer",),
+    ("Average", "Avg", ("Buffer",),
      "Subtracts the mean of one buffer zone. Drag the edges or the middle of the zone on the plot."),
-    ("Auto BL", "SUB-Auto-BL", ("Start", "End"),
+    ("Auto BL", "Auto-BL", ("Start", "End"),
      "Linear baseline between two stable zones found around the peak."),
-    ("Manual BL", "SUB-Man-BL", ("Start", "End"),
+    ("Manual BL", "Man-BL", ("Start", "End"),
      "Linear baseline between two zones. Drag their edges or their middle on the plot."),
 ]
 ZONE_COLORS = ('#2e9e5b', '#e08e0b')      # Start, End
@@ -160,18 +166,35 @@ class Subtraction:
         return self.series.i[indices].mean(axis=0) - buffer_i, np.sqrt(variance)
 
 
-def describe_peak(q, i, err):
-    """Rg and MW of a curve, as a text. Empty if there is no Guinier region."""
+def analyse_peak(q, i, err):
+    """Analysis of a curve for the plots of the top of the peak (see saxs_plots). None without Guinier region."""
     region = find_guinier_region(q, i)
     if region is None:
-        return ""
+        return None
     try:
         fit = guinier_fit(q, i, err, *region[:2])
     except ValueError:
-        return ""
-    vc, volume = mw_from_vc(q, i, fit.i0, fit.rg) / 1000, porod(q, i, fit.i0, fit.rg)[2] / 1000
-    text = f"Rg: {fit.rg:.2f} ± {fit.rg_err:.2f} Å\nMW (Vc, q<0.3): {vc:.1f} kDa"
-    return text + (f"\nMW (Porod): {volume:.1f} kDa" if volume > 0 else "")
+        return None
+    return dict(q=q, i=i, err=err, fit=fit, q_limit=0.3, mw=mw_from_vc(q, i, fit.i0, fit.rg),
+                mw_porod=porod(q, i, fit.i0, fit.rg)[2])
+
+
+def draw_buffer(fig, r):
+    """Buffer of each zone, and the top of the peak after subtraction."""
+    ax = fig.subplots()
+    for i, name, color in r['buffers']:
+        ax.plot(r['q'], i, color=color, lw=1.2, ls='--' if name == "end" else '-',
+                label=name if name == "buffer" else f"buffer {name}")
+    ok = r['i'] > 0
+    ax.plot(r['q'][ok], r['i'][ok], color=BLUE, lw=1, label=f"{r['top_name']}, subtracted")
+    ax.set_yscale('log')
+    ax.set_ylim(log_limits(r['i'])[0], 2 * max(b[0].max() for b in r['buffers']))
+    ax.set(title='Buffer and top of the peak', xlabel='q (Å⁻¹)', ylabel='I(q)')
+    ax.grid(True, alpha=0.5)
+    ax.legend()
+
+
+SUBME_TABS = TABS + [("Buffer", draw_buffer, 11)]
 
 
 def integral_rise(q, integral, low=0.3, high=0.5):
@@ -274,7 +297,7 @@ class SaveThread(QThread):
 class SubMeApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("JMB-Scripts: SubMe v4.0, buffer subtraction")
+        self.setWindowTitle("JMB-Scripts: SubMe v5.0, buffer subtraction")
         self.worker = None
         self.save_worker = None
         self._clear_data()
@@ -290,6 +313,9 @@ class SubMeApp(QMainWindow):
         self.series = None
         self.auto_zones = None        # [(first, last), (first, last)] in frame numbers
         self.subtraction = None
+        self.result = None            # analysis of the top of the peak, for the plots on the left
+        self.top_name = ""
+        self.saved_folder = None      # last folder saved, for "Open in Ragtime"
         self.spans = []               # movable zones of the upper plot
 
     # --- Interface ---
@@ -299,7 +325,9 @@ class SubMeApp(QMainWindow):
         self.setCentralWidget(central)
         layout = QHBoxLayout(central)
         layout.setContentsMargins(8, 8, 8, 8)
+        self.plots = PlotTabs(self._show_cursor, SUBME_TABS)
         self.canvas = new_canvas(self._show_cursor)
+        layout.addWidget(self.plots, stretch=1)
         layout.addWidget(self._build_controls())
         layout.addWidget(self.canvas, stretch=1)
 
@@ -369,11 +397,14 @@ class SubMeApp(QMainWindow):
         self.save_button = button("Subtract && Save", self.subtract_and_save)
         box.addWidget(self.save_button)
         self.saved_label = label("hint")
+        self.ragtime_button = button("Open in Ragtime", self._open_in_ragtime, "secondary")
+        self.ragtime_button.setToolTip("Opens the subtracted files in Ragtime")
+        box.addWidget(self.ragtime_button)
 
         box.addStretch()
         self.zoom_checkbox = QCheckBox("Zoom on the buffer and the plateau")
         self.zoom_checkbox.setChecked(True)
-        self.zoom_checkbox.toggled.connect(self._draw)
+        self.zoom_checkbox.toggled.connect(self._update)
         box.addWidget(self.zoom_checkbox)
         row = QHBoxLayout()
         row.addWidget(button("Reset", self.reset, "secondary"))
@@ -409,6 +440,7 @@ class SubMeApp(QMainWindow):
         for b in self.zone_buttons:
             b.setEnabled(enabled)
         self.save_button.setEnabled(enabled and self.subtraction is not None)
+        self.ragtime_button.setEnabled(enabled and self.saved_folder is not None)
 
     # --- Loading ---
 
@@ -536,31 +568,61 @@ class SubMeApp(QMainWindow):
         try:
             self.subtraction = Subtraction(self.series, self._zones())
         except ValueError as e:
-            self.subtraction = None
+            self.subtraction = self.result = None
             self.info_label.setText(f"<font color='{DARK_RED}'>{e}</font>")
         else:
+            self._analyse_top()
             self._show_info()
         self._enable_buttons(not self._saving())
         self._draw()
 
+    def _analyse_top(self):
+        """Analysis of the mean of the top of the peak, for the plots on the left (None without Guinier region)."""
+        s, series = self.subtraction, self.series
+        top = s.top()
+        i, err = s.mean(top)
+        self.top_name = f"frames {series.frames[top[0]]}–{series.frames[top[-1]]}"
+        self.result = analyse_peak(series.q, i, err)
+        if self.result is None:
+            return
+        names = ("start", "end") if len(s.zones) == 2 else ("buffer",)
+        self.result.update(
+            top_name=self.top_name, vc_zoom=self.zoom_checkbox.isChecked(),
+            buffers=[(b[0], name, color) for b, name, color in zip(s.buffers, names, ZONE_COLORS)],
+            mw_text=f"{self.top_name}\nMW (q<0.3): {self.result['mw'] / 1000:,.1f} kDa")
+        if self._method() != AUTO:
+            reference = Subtraction(series, self.auto_zones).mean(top)[0]
+            self.result.update(vc_reference=vc_integral(series.q, reference), vc_reference_label='Auto BL')
+
     def _show_info(self):
-        """Numbers that help to choose the method and to check the zones."""
-        s = self.subtraction
+        """Key values, to choose the method and to check the zones."""
+        s, r = self.subtraction, self.result
         top = int(np.argmax(s.trace))
         height = s.trace[top]
-        used = s.top()
-        i, err = s.mean(used)
-        lines = [f"Peak: frame {self.frames[top]}"]
+        lines = [f"<b>Peak</b>: frame {self.frames[top]}"]
         if len(s.zones) == 2 and height > 0:
             drift = 100 * (s.baseline[-1] - s.baseline[0]) / height
             lines.append(f"Buffer drift: {drift:+.2f} % of the peak")
+        i = s.mean(s.top())[0]
         rise = integral_rise(self.series.q, vc_integral(self.series.q, i))
         if rise:
             lines.append("Vc integral, q {1:.1f} to {2:.1f}: {0:+.1f} %".format(*rise))
-        peak = describe_peak(self.series.q, i, err)
-        if peak:
-            lines += ["", f"Mean of frames {self.frames[used[0]]}–{self.frames[used[-1]]}:", peak]
-        self.info_label.setText("\n".join(lines))
+        lines += ["", f"<b>Top of the peak</b> ({self.top_name}):"]
+        if r is None:
+            lines.append(f"<font color='{DARK_RED}'>No Guinier region found</font>")
+        else:
+            fit = r['fit']
+            lines += [f"Rg: {fit.rg:.2f} ± {fit.rg_err:.2f} Å", f"I(0): {fit.i0:.3e}",
+                      f"q·Rg: {fit.qmin_rg:.2f} – {fit.qmax_rg:.2f}",
+                      f"MW (Vc, q &lt; 0.3): {r['mw'] / 1000:.1f} kDa"]
+            if r['mw_porod'] > 0:
+                lines.append(f"MW (Porod): {r['mw_porod'] / 1000:.1f} kDa")
+        self.info_label.setText("<br>".join(lines))
+
+    def _info_text(self):
+        """The key values as plain text, for parameters.txt."""
+        text = self.info_label.text().replace("<br>", "\n").replace("&lt;", "<")
+        return re.sub(r"</?(b|font)[^>]*>", "", text)
 
     def _draw(self):
         for span in self.spans:
@@ -573,6 +635,7 @@ class SubMeApp(QMainWindow):
                 ax = self._draw_figure(fig)
                 self._draw_zones(ax)
         self.canvas.draw_idle()
+        self.plots.show_result(self.result)
 
     def _draw_zones(self, ax):
         """The zones on the screen: they can be moved, except the automatic ones."""
@@ -597,18 +660,15 @@ class SubMeApp(QMainWindow):
         ax.set_visible(True)
 
     def _draw_figure(self, fig, fixed_zones=False):
-        """Draws the plots and returns the upper one. fixed_zones: for a saved figure."""
+        """Integrals of the series: raw (returned, the zones are drawn on it) and subtracted.
+        fixed_zones: for a saved figure."""
         series, s = self.series, self.subtraction
-        grid = fig.add_gridspec(2, 3)
-        ax = fig.add_subplot(grid[0, :])
-        ax_sub, ax_q, ax_vc = (fig.add_subplot(grid[1, k]) for k in range(3))
-
+        ax, ax_sub = fig.subplots(2, 1, sharex=True)
         ax.plot(series.frames, series.trace, color=BLUE, lw=1, label='raw')
-        ax.set(title='Raw integral', xlabel='Frame', ylabel='Integral of I(q)')
-        ax_sub.set(title='After subtraction', xlabel='Frame', ylabel='Integral of I(q)')
-        ax_q.set(title='Buffer and top of the peak', xlabel='q (Å⁻¹)', ylabel='I(q)')
-        ax_vc.set(title='Vc integral: plateau?', xlabel='q (Å⁻¹)', ylabel='Integral of q·I(q)')
-        for a in (ax, ax_sub, ax_q, ax_vc):
+        ax.set(title='Raw integral', ylabel='Integral of I(q)')
+        ax_sub.set(title='After subtraction: zero on both sides of the peak?', xlabel='Frame',
+                   ylabel='Integral of I(q)')
+        for a in (ax, ax_sub):
             a.grid(True, alpha=0.5)
         if not s:
             return ax
@@ -626,35 +686,14 @@ class SubMeApp(QMainWindow):
             low, high = min(low, s.baseline.min()), max(high, s.baseline.max())
             room = 0.6 * (high - low) + 1e-9 * abs(high)
             ax.set_ylim(low - room, high + room)
-        ax.legend(handles=[*ax.get_lines(), *patches], loc='upper left', ncols=4, fontsize=8)
+        ax.legend(handles=[*ax.get_lines(), *patches], loc='upper left', ncols=2, fontsize=8)
 
         ax_sub.plot(series.frames, s.trace, color=BLUE, lw=1)
         ax_sub.axhline(0, color=DARK_RED, lw=1)
-
-        for (i, _, _), name, color in zip(s.buffers, names, ZONE_COLORS):
-            ax_q.plot(series.q, i, color=color, lw=1.2, ls='--' if name == "end" else '-',
-                      label=name if name == "buffer" else f"buffer {name}")
         top = s.top()
-        top_name = f"frames {series.frames[top[0]]}–{series.frames[top[-1]]}"
-        i, _ = s.mean(top)
-        ok = i > 0
-        ax_q.plot(series.q[ok], i[ok], color=BLUE, lw=1, label=f"{top_name}, subtracted")
-        ax_q.set_yscale('log')
-        ax_q.set_ylim(log_limits(i)[0], 2 * max(b[0].max() for b in s.buffers))
-        ax_q.legend(fontsize=8)
-
-        integral = vc_integral(series.q, i)
-        if self._method() != AUTO:
-            reference = vc_integral(series.q, Subtraction(series, self.auto_zones).mean(top)[0])
-            ax_vc.plot(series.q, reference, color='grey', lw=1, ls='--', label='Auto BL')
-        ax_vc.plot(series.q, integral, color=BLUE, label=top_name)
-        level = np.interp(0.2, series.q, integral)
-        if level > 0:
-            if self.zoom_checkbox.isChecked():
-                ax_vc.set_ylim(0.8 * level, 1.4 * level)
-            else:
-                ax_vc.set_ylim(bottom=0)
-        ax_vc.legend(loc='upper left', fontsize=8)
+        ax_sub.axvspan(series.frames[top[0]] - 0.5, series.frames[top[-1]] + 0.5, color='grey', alpha=0.2,
+                       label=f"top of the peak: {self.top_name}")
+        ax_sub.legend(loc='upper left', fontsize=8)
         return ax
 
     # --- Saving ---
@@ -662,8 +701,19 @@ class SubMeApp(QMainWindow):
     def _saving(self):
         return self.save_worker is not None and self.save_worker.isRunning()
 
+    def _parameters(self):
+        """Input and settings: a folder made with the same ones is replaced, not versioned."""
+        s, (name, _, zone_names, _) = self.subtraction, METHODS[self._method()]
+        rows = [("Input", self.directory_path), ("Frames", f"{self.frames[0]}-{self.frames[-1]}"),
+                ("Method", name)]
+        return rows + [(f"{z} zone", f"{zone[0]}-{zone[1]}") for z, zone in zip(zone_names, s.zones)]
+
     def _output_folder(self):
-        return os.path.join(os.path.dirname(self.directory_path), METHODS[self._method()][1])
+        """SAXSier/<method>/1-SubMe, in a new version of <method> if the zones are not the same."""
+        rows = self._parameters()
+        series = versioned(os.path.join(saxsier_root(self.directory_path), METHODS[self._method()][1]),
+                           reuse=lambda folder: read_parameters(os.path.join(folder, SUBME)) == rows)
+        return os.path.join(series, SUBME)
 
     def subtract_and_save(self):
         if self.subtraction is None or self._saving():
@@ -673,10 +723,8 @@ class SubMeApp(QMainWindow):
             os.makedirs(folder, exist_ok=True)
             self._save_report(folder)
             if len(s.zones) == 1:
-                buffer_dir = os.path.join(os.path.dirname(self.directory_path), "Buffer")
-                os.makedirs(buffer_dir, exist_ok=True)
                 first, last = s.zones[0]
-                np.savetxt(os.path.join(buffer_dir, f"buffer-av-{first}-{last}.dat"),
+                np.savetxt(os.path.join(folder, f"buffer-av-{first}-{last}.dat"),
                            np.c_[self.series.q, s.buffers[0][0], s.buffers[0][1]],
                            fmt="%.6e", header="q\tI(q) (Average)\tError")
         except OSError as e:
@@ -692,17 +740,21 @@ class SubMeApp(QMainWindow):
 
     def _save_report(self, folder):
         """The plots and the parameters, to know later how the files were made."""
-        s = self.subtraction
+        report = report_folder(folder)
+        s, series = self.subtraction, self.series
         with matplotlib.rc_context({'font.size': 9}):
-            fig = Figure(figsize=(13, 8), layout='constrained')
+            fig = Figure(figsize=(9, 8), layout='constrained')
             self._draw_figure(fig, fixed_zones=True)
-            fig.savefig(os.path.join(folder, "SubMe_Graph.png"), dpi=150)
-        with open(os.path.join(folder, "SubMe_Parameters.txt"), 'w', encoding='utf-8') as f:
-            f.write(f"Data\t{self.directory_path}\nFrames\t{self.frames[0]}-{self.frames[-1]}\n")
-            f.write(f"Method\t{METHODS[self._method()][0]}\n")
-            for name, zone in zip(METHODS[self._method()][2], s.zones):
-                f.write(f"{name} zone\t{zone[0]}-{zone[1]}\n")
-            f.write(f"\n{self.info_label.text()}\n")
+            fig.savefig(os.path.join(report, "SubMe_Integrals.png"), dpi=150)
+        self.plots.save_overview(os.path.join(report, "SubMe_Overview.png"))
+        np.savetxt(os.path.join(report, "SubMe_Integrals.txt"),
+                   np.c_[series.frames, series.trace, s.baseline, s.trace], fmt="%.6e",
+                   header="Frame\tRaw integral\tBaseline\tSubtracted integral")
+        np.savetxt(os.path.join(report, "SubMe_Top_of_peak.txt"), np.c_[(series.q, *s.mean(s.top()))],
+                   fmt="%.6e", header=f"Mean of the {self.top_name}, subtracted\nq\tI(q)\tError")
+        write_parameters(folder, "SubMe v5.0", self._parameters())
+        with open(os.path.join(report, "parameters.txt"), 'a', encoding='utf-8') as f:
+            f.write(f"\n{self._info_text()}\n")
 
     def _is_current(self):
         """False for a late signal of a cancelled saving."""
@@ -716,8 +768,10 @@ class SubMeApp(QMainWindow):
         if self._is_current():
             self.save_worker.wait()
             self._save_button_ready()
+            self.saved_folder = self.save_worker.folder
             self.saved_label.setText(breakable(
-                f"{len(self.frames)} files saved in {os.path.basename(self.save_worker.folder)}"))
+                f"{len(self.frames)} files saved in SAXSier/{os.path.basename(os.path.dirname(self.saved_folder))}/{SUBME}"))
+            self.ragtime_button.setEnabled(True)
 
     def _on_save_failed(self, message):
         if self._is_current():
@@ -728,6 +782,10 @@ class SubMeApp(QMainWindow):
     def _save_button_ready(self):
         self.save_button.setText("Subtract && Save")
         self._enable_buttons(self.series is not None)
+
+    def _open_in_ragtime(self):
+        from ragtime import SAXSAnalysisApp
+        open_window(SAXSAnalysisApp).load_directory(self.saved_folder)
 
     # --- Reset and close ---
 
@@ -750,7 +808,7 @@ class SubMeApp(QMainWindow):
         self._save_button_ready()
 
     def _draw_nothing(self):
-        self.series = None
+        self.series = self.result = None
         self._draw()
 
     def closeEvent(self, event):

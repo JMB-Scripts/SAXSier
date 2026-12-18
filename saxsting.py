@@ -1,5 +1,5 @@
 """
-SAXSting v6.0: comparison of several SAXS curves (part of the SAXSier suite).
+SAXSting v6.1: comparison of several SAXS curves (part of the SAXSier suite).
 
 WORKFLOW
 1. "Add .dat Files", or drag and drop them on the window. Each file is analysed at once, with
@@ -24,16 +24,18 @@ METHODS
   A curve that keeps rising often means that the buffer is badly subtracted.
 - Average: each curve is divided by its I(0), then weighted by 1/sigma^2.
 
-OUTPUT of "Save Full Report": a new folder SAXSting-NN with
-- 00_Results_Summary.txt and the plots (PNG and SVG)
-- source_data_txt/: curve, Guinier fit, Kratky and Vc integral of each file
+OUTPUT, in SAXSier/SAXSting-NN/ (see saxs_common, "Output folders"). The same files, with the
+same check boxes, go to the same folder; otherwise a new folder is made.
+- Averaged_Normalized_Curves.dat: the average ("Average Checked Files")
+- report/ ("Save Full Report"): 00_Results_Summary.txt, the plots (PNG and SVG), parameters.txt,
+  source_data_txt/: curve, Guinier fit, Kratky and Vc integral of each file
 """
 import os
 
 from saxs_common import (
     BLUE, UNITS, set_role, run_standalone, read_dat, convert_unit, breakable, unique_names,
     guinier_fit, find_guinier_region, mw_from_vc, mw_q_limit, porod, vc_integral,
-    average_normalized,
+    average_normalized, saxsier_root, report_folder, write_parameters,
 )
 from saxs_plots import (
     PlotTabs, MwLimitRow, NumberItem, color_icon, curve_colors, cursor_text, log_limits,
@@ -230,9 +232,10 @@ COLUMNS = ["File", "Rg (Å)", "I(0)", "MW Vc (kDa)", "MW Porod (kDa)", "State",
 class SAXStingApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("JMB-Scripts: SAXSting v6.0, comparison of curves")
+        self.setWindowTitle("JMB-Scripts: SAXSting v6.1, comparison of curves")
         self.setAcceptDrops(True)
         self.curves = []
+        self.output = None            # (files, checked files, folder) of the last saving
         self._build_ui()
         screen = self.screen().availableGeometry()
         self.resize(min(1500, int(screen.width() * 0.95)), min(920, int(screen.height() * 0.92)))
@@ -561,43 +564,57 @@ class SAXStingApp(QMainWindow):
 
     # --- Output ---
 
+    def _output_folder(self):
+        """SAXSier/SAXSting-NN: the same as the last time for the same files and check boxes."""
+        files = [c.path for c in self.curves]
+        checked = [c.path for c in self.curves if c.checked]
+        if self.output and self.output[:2] == (files, checked):
+            return self.output[2]
+        root = saxsier_root(self.curves[0].path)
+        n = 1
+        while os.path.exists(os.path.join(root, f"SAXSting-{n:02d}")):
+            n += 1
+        folder = os.path.join(root, f"SAXSting-{n:02d}")
+        os.makedirs(folder)
+        self.output = files, checked, folder
+        return folder
+
+    def _write_parameters(self, folder):
+        write_parameters(folder, "SAXSting v6.1",
+                         [("Input", c.path) for c in self.curves if c.checked]
+                         + [("Not checked", c.path) for c in self.curves if not c.checked]
+                         + [("MW up to q", self.limit.combo.currentText())])
+
     def _average(self):
         used = [c for c in self.curves if c.checked and c.fit]
-        folder = os.path.dirname(used[0].path)
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save Averaged Data", os.path.join(folder, "Averaged_Normalized_Curves.dat"),
-            "Data Files (*.dat)")
-        if not path:
-            return
         try:
+            folder = self._output_folder()
+            path = os.path.join(folder, "Averaged_Normalized_Curves.dat")
             mean = average_normalized([np.c_[c.q, c.i / c.fit.i0, c.err / c.fit.i0] for c in used])
             files = "\n".join(c.path for c in used)
             np.savetxt(path, mean, fmt="%.6e",
                        header=f"Average of {len(used)} files, each divided by its I(0):\n{files}\n"
                               "q (A^-1)\tI(q)/I(0)\tError")
+            self._write_parameters(folder)
         except (OSError, ValueError) as e:
             QMessageBox.critical(self, "Error", str(e))
             return
-        self.saved_label.setText(breakable(f"Average of {len(used)} files saved in {os.path.basename(path)}"))
+        self.saved_label.setText(breakable(
+            f"Average of {len(used)} files saved in SAXSier/{os.path.basename(folder)}/{os.path.basename(path)}"))
 
     def _save_report(self):
-        parent = QFileDialog.getExistingDirectory(
-            self, "Select Parent Directory for Output", os.path.dirname(self.curves[0].path))
-        if not parent:
-            return
-        n = 1
-        while os.path.exists(os.path.join(parent, f"SAXSting-{n:02d}")):
-            n += 1
-        folder = os.path.join(parent, f"SAXSting-{n:02d}")
         try:
-            os.makedirs(os.path.join(folder, "source_data_txt"))
-            self._save_plots(folder)
-            self._save_table(folder)
-            self._save_curves(os.path.join(folder, "source_data_txt"))
+            folder = self._output_folder()
+            report = report_folder(folder)
+            os.makedirs(os.path.join(report, "source_data_txt"), exist_ok=True)
+            self._save_plots(report)
+            self._save_table(report)
+            self._save_curves(os.path.join(report, "source_data_txt"))
+            self._write_parameters(folder)
         except OSError as e:
             QMessageBox.critical(self, "Save Error", str(e))
             return
-        self.saved_label.setText(breakable(f"Report saved in {os.path.basename(folder)}"))
+        self.saved_label.setText(breakable(f"Report saved in SAXSier/{os.path.basename(folder)}/report"))
 
     def _save_plots(self, folder):
         view = self._view(selected=None)

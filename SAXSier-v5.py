@@ -48,9 +48,9 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QFrame, QMessageBox
 )
-from PySide6.QtCore import Qt, QThread
+from PySide6.QtCore import Qt
 
-from saxs_common import apply_style, set_role
+from saxs_common import apply_style, set_role, open_window, forget_closed_windows, OPEN_WINDOWS
 from ragtime import SAXSAnalysisApp
 from sexier import MainWindow as SexierMainWindow
 from sub_me import SubMeApp
@@ -58,26 +58,30 @@ from saxsting import SAXStingApp
 from SAXSpectation import SAXSpectationApp
 from dammif import DammifApp
 
-# (button, description, window)
+# (section title, [(button, description, window)]): the steps of an analysis, in order, then the tools
 TOOLS = [
-    ("Ragtime",
-     "Guinier and MW analysis on a series of SEC-SAXS profiles: I(0) vs Rg and I(0) vs MW.",
-     SAXSAnalysisApp),
-    ("Sexier",
-     "Detailed analysis of a single profile: Guinier, Kratky, MW, P(r) by BIFT or GNOM.",
-     SexierMainWindow),
-    ("SAXSting",
-     "Superimposes several SAXS curves and compares Rg, I(0), MW and Kratky.",
-     SAXStingApp),
-    ("SubMe",
-     "Buffer subtraction for SEC-SAXS, with an averaged region or a linear baseline.",
-     SubMeApp),
-    ("SAXSpectations",
-     "Fits of models to the data (.fit, .fir): normalised residuals, chi² and comparison.",
-     SAXSpectationApp),
-    ("Dammif",
-     "Ab initio models from a GNOM P(r): DAMMIF, average by DAMAVER, refinement by DAMMIN.",
-     DammifApp),
+    ("Analysis, step by step", [
+        ("1. SubMe",
+         "Buffer subtraction for SEC-SAXS, with an averaged region or a linear baseline.",
+         SubMeApp),
+        ("2. Ragtime",
+         "Guinier and MW analysis on a series of SEC-SAXS profiles: I(0) vs Rg and I(0) vs MW.",
+         SAXSAnalysisApp),
+        ("3. Sexier",
+         "Detailed analysis of a single profile: Guinier, Kratky, MW, P(r) by BIFT or GNOM.",
+         SexierMainWindow),
+        ("4. Dammif",
+         "Ab initio models from a GNOM P(r): DAMMIF, average by DAMAVER, refinement by DAMMIN.",
+         DammifApp),
+    ]),
+    ("Tools", [
+        ("SAXSting",
+         "Superimposes several SAXS curves and compares Rg, I(0), MW and Kratky.",
+         SAXStingApp),
+        ("SAXSpectations",
+         "Fits of models to the data (.fit, .fir): normalised residuals, chi² and comparison.",
+         SAXSpectationApp),
+    ]),
 ]
 
 
@@ -87,8 +91,7 @@ class SAXSLauncher(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("JMB-Scripts: SAXSier")
-        self.resize(560, 500)
-        self.opened_windows = []
+        self.resize(560, 560)
 
         main_widget = QWidget()
         layout = QVBoxLayout(main_widget)
@@ -99,8 +102,11 @@ class SAXSLauncher(QMainWindow):
         title.setAlignment(Qt.AlignCenter)
         layout.addWidget(title)
 
-        for name, description, window_class in TOOLS:
-            layout.addWidget(self._create_tool_card(name, description, window_class))
+        for section, tools in TOOLS:
+            layout.addSpacing(6)
+            layout.addWidget(QLabel(f"<b>{section}</b>"))
+            for name, description, window_class in tools:
+                layout.addWidget(self._create_tool_card(name, description, window_class))
         layout.addStretch()
 
         quit_button = set_role(QPushButton("Quit Application"), "danger")
@@ -124,25 +130,12 @@ class SAXSLauncher(QMainWindow):
         return card
 
     def launch(self, window_class):
-        self._forget_closed_windows()
-        window = window_class()
-        self.opened_windows.append(window)
-        window.show()
-
-    def _forget_closed_windows(self):
-        """Frees closed windows, except those whose calculation is still running."""
-        still_used = []
-        for window in self.opened_windows:
-            busy = any(isinstance(v, QThread) and v.isRunning() for v in vars(window).values())
-            if window.isVisible() or busy:
-                still_used.append(window)
-            else:
-                window.deleteLater()
-        self.opened_windows = still_used
+        open_window(window_class)
 
     def quit_application(self):
         """Closes every window of the suite, after confirmation if tools are still open."""
-        n_open = sum(w.isVisible() for w in self.opened_windows)
+        forget_closed_windows()
+        n_open = sum(w.isVisible() for w in OPEN_WINDOWS)
         if n_open:
             answer = QMessageBox.question(
                 self, "Quit SAXSier", f"{n_open} tool window(s) still open. Close everything?")

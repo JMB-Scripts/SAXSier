@@ -28,9 +28,17 @@ The suite is built with Python (3.10 to 3.13), PySide6, and Matplotlib, ensuring
 
 🛠️ **Included Tools**
 
-SAXSier v5 includes six specialized modules accessible via a central launcher:
+SAXSier v5 includes six specialized modules accessible via a central launcher. The first four are the steps of an analysis, in order: each one opens its result in the next one ("Open in ..." buttons). The last two are tools for any data.
 
-**1. Ragtime (v6.1) - SEC-SAXS Analysis**
+**Analysis, step by step**
+
+**1. SubMe (v5.0) - Buffer Subtraction**
+
+Three methods, one tab each: average buffer, automatic linear baseline, manual linear baseline. The buffer zones are moved with the mouse.
+
+Visualization: laid out as Ragtime. The top of the peak after subtraction is shown as in Ragtime and Sexier (Form Factor, Guinier, Normalized Kratky, Volume of Correlation, whose integral should reach a plateau with a good baseline), the key values (Rg, I(0), MW, buffer drift) are next to the settings, and the raw and subtracted integrals of the series are on the right.
+
+**2. Ragtime (v6.2) - SEC-SAXS Analysis**
 
 Designed for Size-Exclusion Chromatography coupled with SAXS.
 
@@ -38,7 +46,7 @@ Unified Visualization: I(0) vs Rg and I(0) vs MW for the whole elution, and for 
 
 A strip shows the whole elution: two bars zoom on the peak. Two other bars select the frames to merge, and the "Selection" tab compares them as SAXSting does, coloured from the first frame to the last, to see a drift along the peak before averaging.
 
-**2. Sexier (v8.1) - Detailed Structural Analysis**
+**3. Sexier (v8.2) - Detailed Structural Analysis**
 
 A comprehensive tool for analyzing single scattering profiles.
 
@@ -48,7 +56,19 @@ P(r) Distribution: BIFT (Bayesian Indirect Fourier Transform), or GNOM if ATSAS 
 
 Molecular Weight: Estimates MW using the Volume of Correlation ($V_c$) and the Porod volume.
 
-**3. SAXSting (v6.0) - Comparison & Averaging**
+**4. Dammif (v1.3) - Ab initio Models** *(new)*
+
+Starts from a GNOM .out file (Sexier can write it). Runs several DAMMIF at the same time. "Average" runs DAMAVER on the checked models in a few seconds: look at the similarity of the models, uncheck some and average again. "Refine" then refines the chosen average with DAMMIN.
+
+Fits, shape, similarity and progress of the calculations at a glance. A summary shows which models were averaged and the clusters of similar shapes found by DAMAVER. "Main cluster only" and "Exclude outliers" choose the models of the next average.
+
+At the end of DAMMIN, the envelope of the refined model is written as a CCP4 map (`dam_ccp4.py`, beads smoothed at 12 Å). Opens the models and the envelope in PyMOL or ChimeraX; the envelope is shown as a mesh, at the level that just holds every bead. `dam_ccp4.py` can also be used alone: `python dam_ccp4.py model.cif`.
+
+**Needs ATSAS**, see below.
+
+**Tools**
+
+**SAXSting (v6.1) - Comparison & Averaging**
 
 Curve Superimposition: Compare multiple datasets visually, raw or normalized ($I/I_0$).
 
@@ -56,29 +76,33 @@ All key parameters ($R_g$, MW, Kratky) are in one table to judge the differences
 
 Averaging: Statistical averaging of selected curves with error propagation.
 
-**4. SubMe (v4.0) - Buffer Subtraction**
-
-Three methods, one tab each: average buffer, automatic linear baseline, manual linear baseline. The buffer zones are moved with the mouse.
-
-Visualization: Real-time preview of the subtracted signal, with the integral of the Volume of Correlation (a plateau is the sign of a good baseline).
-
-**5. SAXSpectations (v2.0) - Fits and Residuals** *(new)*
+**SAXSpectations (v2.0) - Fits and Residuals** *(new)*
 
 Reads the fits of CRYSOL, DAMMIF, MONSA... (.fit, .fir) and shows the normalized residuals.
 
 Compares several models, recalculates χ², and detects systematic differences with the longest run test (used by CorMap).
 
-**6. Dammif (v1.1) - Ab initio Models** *(new)*
-
-Starts from a GNOM .out file (Sexier can write it). Runs several DAMMIF at the same time, then "Average and refine": DAMAVER averages the checked models and DAMMIN refines the average.
-
-Fits, shape, similarity and progress of the calculations at a glance. A summary shows which models were averaged and the clusters of similar shapes found by DAMAVER. "Main cluster only" and "Exclude outliers" choose the models of the next average.
-
-At the end of DAMMIN, the envelope of the refined model is written as a CCP4 map (`dam_ccp4.py`, beads smoothed at 12 Å, contour level giving the volume of the model). Opens the models and the envelope in PyMOL or ChimeraX. `dam_ccp4.py` can also be used alone: `python dam_ccp4.py model.cif`.
-
-**Needs ATSAS**, see below.
-
 All the plots can be zoomed and moved with the small toolbar above them.
+
+📁 **Where the files are saved**
+
+All the tools write in one `SAXSier/` folder, created next to the first data you open. Everything that comes from one subtraction is kept together, with one folder per step; each output is the input of the next step:
+
+```
+SAXSier/
+  Man-BL/                                  one subtraction
+    1-SubMe/                               subtracted frames
+    2-Ragtime/Peak-756-767/                average-756-767.dat, frames/ (copies of the frames)
+    3-Sexier/average-756-767/              average-756-767_GNOM.out
+    4-Dammif/average-756-767_GNOM/         01/ 02/ ... Damaver-4models/
+  Man-BL-v2/                               another baseline: kept apart
+  SAXSting-01/                             Averaged_Normalized_Curves.dat
+```
+
+- The files used by the next step (`.dat`, `.out`) are at the top of each folder. The plots, the summary and the text files of the plots are in its `report/` subfolder, with `parameters.txt` (input file, settings, date).
+- SubMe makes a new subtraction folder (`Man-BL-v2`...) when the zones change; the same zones replace the files.
+- Each tool also works alone: data opened from elsewhere get their own folder in a `SAXSier/` next to them, named after them.
+- "Open in Ragtime" (SubMe), "Open in Sexier" (Ragtime) and "Open in Dammif" (Sexier, after GNOM) open the result in the next tool.
 
 ⚙️ **Installation**
 

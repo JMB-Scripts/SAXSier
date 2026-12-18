@@ -11,6 +11,8 @@ The analysis of a profile is a dictionary:
     q_limit   : upper limit of the Vc integral, in A^-1
     mw        : MW in Da
     mw_text   : (optional) text of the box in the Vc plot
+    vc_reference, vc_reference_label : (optional) another Vc integral, drawn in grey
+    vc_zoom   : (optional) True to zoom on the plateau of the Vc integral
     log_q     : (optional) True for a logarithmic q axis in the form factor
 """
 from saxs_common import (
@@ -100,13 +102,21 @@ def draw_vc(fig, r):
     ax.axvline(r['q_limit'], c=LIGHT_BLUE, ls='--')
     ax.set_ylim(bottom=0)
     ax_int.set_ylim(bottom=0)
+    level = np.interp(0.2, q, vc_integral(q, i))
+    if r.get('vc_zoom') and level > 0:
+        ax_int.set_ylim(0.8 * level, 1.4 * level)      # zoom on the plateau of the integral
     ax.grid(True, alpha=0.5)
     ax.set(title='Volume of Correlation', xlabel='q (Å⁻¹)', ylabel='q·I(q)')
     ax.tick_params(axis='y', labelcolor=BLUE)
     ax_int.tick_params(axis='y', labelcolor=RED)
     for a in (ax, ax_int):
         a.ticklabel_format(style='sci', axis='y', scilimits=(0, 0))
-    ax_int.legend(handles=[line1, line2], loc='center right')
+    handles = [line1, line2]
+    if r.get('vc_reference') is not None:
+        # Another integral to compare with (SubMe: the automatic baseline)
+        line3, = ax_int.plot(q, r['vc_reference'], c='grey', ls='--', lw=1, label=r['vc_reference_label'])
+        handles.append(line3)
+    ax_int.legend(handles=handles, loc='center right')
     text = r.get('mw_text') or f"MW (q<{r['q_limit']:.2f}): {r['mw'] / 1000:,.1f} kDa"
     ax_int.text(0.96, 0.05, text, transform=ax_int.transAxes, ha='right', va='bottom', bbox=NOTE_BOX)
 

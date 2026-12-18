@@ -2,7 +2,8 @@
 saxs_common: code shared by every tool of the SAXSier suite.
 
 1. Style    : one flat look for all windows (apply_style, set_role, run_standalone)
-2. Files    : reading .dat files, q units, frame numbers
+2. Files    : reading .dat files, q units, frame numbers, output folders (SAXSier/),
+               windows opened from another tool
 3. Analysis : Guinier fit, automatic Guinier region, MW from Vc, Porod volume
 
 Conventions used everywhere:
@@ -201,8 +202,8 @@ class FileLoadingThread(QThread):
         except OSError as e:
             print(f"Cannot read {self.directory}: {e}")
             names = []
-        # An average written by Ragtime is not a frame of the series
-        names = [n for n in names if not n.startswith("average-")]
+        # An average written by Ragtime, or the buffer written by SubMe, is not a frame of the series
+        names = [n for n in names if not n.startswith(("average-", "buffer-av-"))]
         for name in names:
             try:
                 files.append((name, read_dat(os.path.join(self.directory, name))))
@@ -227,6 +228,132 @@ def unique_names(paths):
 def breakable(text):
     """Lets Qt wrap long file names after each underscore."""
     return text.replace('_', '_\u200b')
+
+
+###############################################
+# Output folders
+###############################################
+# Every tool writes in one SAXSier/ folder, next to the first data opened, with one folder per
+# subtraction (or per comparison of SAXSting), and in it one folder per step:
+#   SAXSier/Man-BL/1-SubMe/                              subtracted frames
+#   SAXSier/Man-BL/2-Ragtime/Peak-756-767/               average-756-767.dat, frames/
+#   SAXSier/Man-BL/3-Sexier/average-756-767/             average-756-767_GNOM.out
+#   SAXSier/Man-BL/4-Dammif/average-756-767_GNOM/        01/ 02/ ... Damaver-4models/
+#   SAXSier/Man-BL-v2/...                                another baseline
+#   SAXSier/SAXSting-01/                                 Averaged_Normalized_Curves.dat
+# The files used by the next step (.dat, .out) are at the top of each folder; the plots, the
+# summary and the text files of the plots are in its report/ subfolder.
+# Data that do not come from SAXSier/ get a folder of their own, named after them.
+
+ROOT_NAME = "SAXSier"
+SUBME, RAGTIME, SEXIER, DAMMIF = "1-SubMe", "2-Ragtime", "3-Sexier", "4-Dammif"
+
+
+def saxsier_root(path):
+    """The SAXSier/ folder that holds this file or folder, otherwise a new one next to it."""
+    path = os.path.abspath(path)
+    folder = path
+    while True:
+        if os.path.basename(folder) == ROOT_NAME and os.path.isdir(folder):
+            return folder
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return os.path.join(os.path.dirname(path), ROOT_NAME)
+        folder = parent
+
+
+def series_name(path):
+    """
+    Name of the subtraction (or comparison) a file or folder comes from:
+    Man-BL-v2 for SAXSier/Man-BL-v2/2-Ragtime/Peak-756-767/average-756-767.dat,
+    SAXSting-01 for SAXSier/SAXSting-01/Averaged_Normalized_Curves.dat. None outside SAXSier/.
+    """
+    path = os.path.abspath(path)
+    relative = os.path.relpath(path, saxsier_root(path))
+    if relative == os.curdir or relative.startswith(os.pardir):
+        return None
+    parts = relative.split(os.sep)
+    return parts[0] if len(parts) > 1 or os.path.isdir(path) else None
+
+
+def step_folder(path, step, *names, series):
+    """
+    SAXSier/<subtraction>/<step>/<names...> for this input; it is not created.
+    series: name of the subtraction folder for data that do not come from SAXSier/.
+    """
+    return os.path.join(saxsier_root(path), series_name(path) or series, step, *names)
+
+
+def versioned(folder, reuse=None):
+    """
+    folder, or folder-v2, folder-v3... : the first one that does not exist yet,
+    or that reuse(candidate) accepts (same input and settings: it is replaced).
+    """
+    k = 1
+    while True:
+        candidate = folder + (f"-v{k}" if k > 1 else "")
+        if not os.path.exists(candidate) or (reuse and reuse(candidate)):
+            return candidate
+        k += 1
+
+
+def report_folder(folder):
+    """The report/ subfolder (created): plots, summary and text files of the plots."""
+    path = os.path.join(folder, "report")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def write_parameters(folder, tool, rows):
+    """
+    report/parameters.txt: how the files of this folder were made.
+    rows: (name, value) pairs; the input should be the first one.
+    """
+    from datetime import datetime
+    with open(os.path.join(report_folder(folder), "parameters.txt"), 'w', encoding='utf-8') as f:
+        f.write(f"Tool\t{tool}\nDate\t{datetime.now():%Y-%m-%d %H:%M}\n")
+        for name, value in rows:
+            f.write(f"{name}\t{value}\n")
+
+
+def read_parameters(folder):
+    """The (name, value) pairs of report/parameters.txt, without the tool and the date."""
+    try:
+        with open(os.path.join(folder, "report", "parameters.txt"), encoding='utf-8') as f:
+            rows = [line.rstrip("\n").split("\t", 1) for line in f]
+    except OSError:
+        return None
+    return [tuple(r) for r in rows if len(r) == 2 and r[0] not in ("Tool", "Date")]
+
+
+###############################################
+# Windows opened from another tool
+###############################################
+
+OPEN_WINDOWS = []     # tool windows opened by the launcher or by an "Open in" button
+
+
+def open_window(window_class):
+    """Opens a tool window and keeps it alive (a window without a reference is deleted)."""
+    forget_closed_windows()
+    window = window_class()
+    OPEN_WINDOWS.append(window)
+    window.show()
+    window.raise_()
+    window.activateWindow()
+    return window
+
+
+def forget_closed_windows():
+    """Frees closed windows, except those whose calculation is still running."""
+    still_used = []
+    for window in OPEN_WINDOWS:
+        busy = any(isinstance(v, QThread) and v.isRunning() for v in vars(window).values())
+        if window.isVisible() or busy:
+            still_used.append(window)
+        else:
+            window.deleteLater()
+    OPEN_WINDOWS[:] = still_used
 
 
 ###############################################

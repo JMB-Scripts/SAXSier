@@ -1,5 +1,5 @@
 """
-Ragtime v6.1: analysis of SEC-SAXS series (part of the SAXSier suite).
+Ragtime v6.2: analysis of SEC-SAXS series (part of the SAXSier suite).
 
 WORKFLOW
 1. Select the folder of .dat files. The frame with the highest integral ("best" frame)
@@ -12,7 +12,8 @@ WORKFLOW
    The "Selection" tab shows these frames as SAXSting does (curves divided by I(0), Guinier,
    Kratky, Vc integral), coloured from the first frame (dark blue) to the last (orange): a drift
    along the peak shows as a gradient.
-5. "Extract & Average Peak" copies these frames to a new Peak-N folder and writes their average.
+5. "Extract & Average Peak" writes the average of these frames, with a copy of the frames.
+   "Open in Sexier" then opens this average in Sexier.
 
 CONVENTIONS
 - Frame numbers are those of the file names, as in SubMe: the number in {braces}, otherwise
@@ -28,16 +29,21 @@ METHODS
   every frame so that their MW can be compared.
 - Average: each frame is divided by its own I(0), then weighted by 1/sigma^2.
 
-OUTPUT, next to the data folder
-- Ragtime-Results/ : Guinier_Analysis.png, Ragtime_Analysis.png/.svg, Ragtime_Results.txt
-- Peak-N/          : copies of the frames and average-FIRST-LAST.dat (q in A^-1, I(0) = 1)
+OUTPUT, in SAXSier/<subtraction>/2-Ragtime/ (see saxs_common, "Output folders"); data that do not
+come from SubMe get SAXSier/<name of the data folder>/2-Ragtime/
+- report/             : Guinier_Analysis.png, Ragtime_Analysis.png/.svg, Ragtime_Results.txt,
+                        parameters.txt
+- Peak-FIRST-LAST/    : average-FIRST-LAST.dat (q in A^-1, I(0) = 1), frames/ (copies of the
+                        frames), report/: parameters.txt, Ragtime_Analysis.png (with the bars of
+                        the selection), Selection.png/.svg. The same frames again replace this folder.
+The plots of report/ are saved again each time the zoom or the selection changes.
 """
 import os
 import shutil
 
 from saxs_common import (
     BLUE, DARK_RED, UNITS, set_role, run_standalone, convert_unit, FileLoadingThread,
-    sort_frames, breakable,
+    sort_frames, breakable, RAGTIME, step_folder, report_folder, write_parameters, open_window,
     guinier_fit, find_guinier_region, mw_from_vc, average_normalized,
 )
 from saxs_plots import PlotTabs, MwLimitRow, new_canvas, cursor_text, TABS
@@ -45,6 +51,7 @@ from saxsting import Curve, draw_overview as draw_comparison
 
 import numpy as np
 import matplotlib
+from matplotlib.figure import Figure
 from scipy.integrate import simpson
 
 from PySide6.QtCore import Qt, QTimer
@@ -102,7 +109,7 @@ FRAME_COLORS = matplotlib.colors.ListedColormap(matplotlib.colormaps['plasma'](n
 class SAXSAnalysisApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("JMB-Scripts: Ragtime v6.1, SEC-SAXS analysis")
+        self.setWindowTitle("JMB-Scripts: Ragtime v6.2, SEC-SAXS analysis")
 
         self.worker = None
         self._clear_data()
@@ -134,6 +141,7 @@ class SAXSAnalysisApp(QMainWindow):
         self.result = None            # everything needed to plot the current frame
         self.reference = None         # Guinier fit of the best frame
         self.batch = None             # index, frame, i0, rg, mw arrays of the last Ragtime run
+        self.average_path = None      # last average written, for "Open in Sexier"
         self.view = None              # (first, last) frames shown on the right-hand plots
         self.ragtime_axes = []        # Rg and MW axes, which share the frame axis
         self.main_axes = []           # I(0) axes behind them, where the bars are drawn
@@ -145,12 +153,17 @@ class SAXSAnalysisApp(QMainWindow):
         self.compared = None          # frames to merge as curves, for the Selection tab
 
     @property
-    def output_path(self):
+    def series_folder(self):
+        """SAXSier/<subtraction>/2-Ragtime (SAXSier/<name of the data folder>/2-Ragtime outside SAXSier)."""
         if not self.directory_path:
             return None
-        path = os.path.join(os.path.dirname(self.directory_path), "Ragtime-Results")
-        os.makedirs(path, exist_ok=True)
-        return path
+        folder = os.path.normpath(self.directory_path)
+        return step_folder(folder, RAGTIME, series=os.path.basename(folder))
+
+    @property
+    def output_path(self):
+        """report/ of the series folder (created)."""
+        return report_folder(self.series_folder) if self.directory_path else None
 
     # --- Interface ---
 
@@ -255,6 +268,12 @@ class SAXSAnalysisApp(QMainWindow):
         box.addWidget(help_label)
         self.extract_button = button("Extract && Average Peak", self.extract_and_average)
         box.addWidget(self.extract_button)
+        self.saved_label = set_role(QLabel(), "hint")
+        self.saved_label.setWordWrap(True)
+        box.addWidget(self.saved_label)
+        self.sexier_button = button("Open in Sexier", self._open_in_sexier, "secondary")
+        self.sexier_button.setToolTip("Opens the last average in Sexier")
+        box.addWidget(self.sexier_button)
 
         box.addStretch()
         row = QHBoxLayout()
@@ -270,6 +289,7 @@ class SAXSAnalysisApp(QMainWindow):
         for b in (self.update_button, self.extract_button,
                   self.best_button, self.goto_button):
             b.setEnabled(enabled)
+        self.sexier_button.setEnabled(enabled and self.average_path is not None)
         i = self.current_index
         self.prev_button.setEnabled(enabled and i is not None and i > 0)
         self.next_button.setEnabled(enabled and i is not None and i < len(self.files_data) - 1)
@@ -687,6 +707,7 @@ class SAXSAnalysisApp(QMainWindow):
             self._apply_zoom()
         elif drag['bar'] in ('first', 'last') and drag['moved']:
             self._show_selection_tab()
+            self.series_save_timer.start()     # the saved plots show the new bars
         elif not drag['moved'] and event.xdata is not None:
             if self._area(event) == 'main':
                 # A click away from the bars shows this frame
@@ -729,6 +750,17 @@ class SAXSAnalysisApp(QMainWindow):
         np.savetxt(os.path.join(self.output_path, "Ragtime_Results.txt"),
                    np.c_[b['frame'], b['i0'], b['rg'], b['mw']],
                    header=f"Frame\tI(0)\tRg\tMW(Da;q<{self.limit.value:.3f})", fmt="%.4e")
+        write_parameters(self.series_folder, "Ragtime v6.2", self._parameters())
+
+    def _parameters(self):
+        ref = self.reference
+        rows = [("Input", self.directory_path),
+                ("Frames", f"{self.frames[0]}-{self.frames[-1]}"),
+                ("Best frame", self.frames[self.best_index])]
+        if ref:
+            rows += [("Guinier range (indices)", f"{ref.imin}-{ref.imax}"),
+                     ("Guinier q range (A^-1)", f"{ref.q[0]:.4f}-{ref.q[-1]:.4f}")]
+        return rows + [("MW up to q", f"{self.limit.value:.3f} ({self.limit.combo.currentText()})")]
 
     # --- Selection of the frames to merge ---
 
@@ -783,6 +815,7 @@ class SAXSAnalysisApp(QMainWindow):
         self._describe_selection()
         if self.batch is not None:
             self._draw_bars()
+            self.series_save_timer.start()
         self._show_selection_tab()
 
     def _describe_selection(self):
@@ -802,7 +835,7 @@ class SAXSAnalysisApp(QMainWindow):
         self.selection_label.setText(text)
 
     def extract_and_average(self):
-        """Copies the selected frames to a new Peak-N folder and writes their average."""
+        """Writes the average of the selected frames in Peak-FIRST-LAST, with a copy of the frames."""
         selected = self._selection()
         if not selected:
             QMessageBox.warning(self, "Frames to merge",
@@ -830,24 +863,48 @@ class SAXSAnalysisApp(QMainWindow):
 
         try:
             average = average_normalized(curves)
-            parent, n = os.path.dirname(self.directory_path), 1
-            while os.path.exists(os.path.join(parent, f"Peak-{n}")):
-                n += 1
-            folder = os.path.join(parent, f"Peak-{n}")
-            os.makedirs(folder)
+            folder = os.path.join(self.series_folder, f"Peak-{first}-{last}")
+            frames_folder = os.path.join(folder, "frames")
+            if os.path.isdir(frames_folder):      # the same frames again: the folder is replaced
+                shutil.rmtree(frames_folder)
+            os.makedirs(frames_folder)
             for index in indices:
                 name = self.files_data[index][0]
-                shutil.copy2(os.path.join(self.directory_path, name), os.path.join(folder, name))
-            np.savetxt(os.path.join(folder, f"average-{first}-{last}.dat"), average, fmt="%.6e",
-                       header="q(A^-1)\tI(q)/I(0)\tError", comments="# ")
+                shutil.copy2(os.path.join(self.directory_path, name), os.path.join(frames_folder, name))
+            path = os.path.join(folder, f"average-{first}-{last}.dat")
+            np.savetxt(path, average, fmt="%.6e", header="q(A^-1)\tI(q)/I(0)\tError", comments="# ")
+            write_parameters(folder, "Ragtime v6.2", self._parameters() + [
+                ("Frames averaged", f"{first}-{last}"),
+                ("Guinier range used to divide by I(0)", f"{guinier_range[0]}-{guinier_range[1]}"),
+                ("Not averaged (no valid Guinier fit)", ", ".join(rejected) or "none")])
         except (OSError, ValueError) as e:
             QMessageBox.critical(self, "Extract & Average", str(e))
             return
 
-        message = f"{len(curves)} frames averaged:\nPeak-{n}/average-{first}-{last}.dat"
+        # The plots of the series, with the bars of this selection, and the frames averaged
+        self._save_ragtime()
+        try:
+            report = report_folder(folder)
+            self.ragtime_canvas.figure.savefig(os.path.join(report, "Ragtime_Analysis.png"), dpi=200)
+            fig = Figure(figsize=(10, 8), layout='constrained')
+            with matplotlib.rc_context({'font.size': 9}):
+                draw_selection(fig, dict(selection=self._compared()))
+                fig.savefig(os.path.join(report, "Selection.png"), dpi=200)
+                fig.savefig(os.path.join(report, "Selection.svg"))
+        except (OSError, ValueError) as e:
+            QMessageBox.critical(self, "Extract & Average", str(e))
+
+        self.average_path = path
+        self.sexier_button.setEnabled(True)
+        relative = os.path.relpath(path, os.path.dirname(os.path.dirname(self.series_folder)))
+        self.saved_label.setText(breakable(f"{len(curves)} frames averaged: SAXSier/{relative}"))
         if rejected:
-            message += f"\n\nCopied but not averaged (no valid Guinier fit): {', '.join(rejected)}"
-        QMessageBox.information(self, "Extract & Average", message)
+            QMessageBox.information(self, "Extract & Average",
+                                    f"Copied but not averaged (no valid Guinier fit): {', '.join(rejected)}")
+
+    def _open_in_sexier(self):
+        from sexier import MainWindow
+        open_window(MainWindow).load_file(self.average_path)
 
     # --- Reset and close ---
 
@@ -863,6 +920,7 @@ class SAXSAnalysisApp(QMainWindow):
         self.limit.clear()
         self.folder_label.setText("No folder selected")
         self.unit_label.setText("")
+        self.saved_label.setText("")
         self._describe_selection()
         self._show_labels()
         self._enable_buttons(False)
